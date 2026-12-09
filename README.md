@@ -7,49 +7,6 @@
 
 ---
 
-## 깃허브 페이지에 올리기
-
-### 1. 저장소 만들기
-
-깃허브에서 새 저장소를 만든다. 이름은 아무거나 — 여기서는 `fm-basics` 라고 하자.
-`README 추가` 같은 선택지는 전부 체크하지 않고 빈 저장소로 둔다.
-
-### 2. 이 폴더를 올린다
-
-터미널에서 이 `web` 폴더로 들어간 뒤:
-
-```bash
-git init
-git add index.html README.md
-git commit -m "FM 합성의 기초 — 웹판"
-git branch -M main
-git remote add origin https://github.com/<내아이디>/fm-basics.git
-git push -u origin main
-```
-
-`<내아이디>` 자리에 본인 깃허브 아이디를 넣는다.
-
-### 3. Pages 켜기
-
-저장소 페이지에서 **Settings → Pages** 로 간다.
-
-- **Source** : `Deploy from a branch`
-- **Branch** : `main` / `/ (root)`
-- **Save**
-
-1~2분 뒤 `https://<내아이디>.github.io/fm-basics/` 에서 열린다.
-
-### 4. 고친 뒤 다시 올릴 때
-
-```bash
-git add -A
-git commit -m "무엇을 고쳤는지"
-git push
-```
-
-푸시하면 알아서 다시 올라간다.
-
----
 
 ## 알아 둘 것
 
