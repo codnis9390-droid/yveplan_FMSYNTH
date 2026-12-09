@@ -1,0 +1,2071 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FM 합성의 기초 — SOUND TOWER</title>
+<style>
+  html, body {
+    margin: 0; height: 100%;
+    background: #E9EBED;
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo",
+                 "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
+    color: #3B4149;
+    overflow: hidden;
+  }
+  #wrap { position: fixed; inset: 0; display: grid; place-items: center; }
+  canvas { display: block; touch-action: none; }
+
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1000" height="700"></canvas></div>
+
+<script>
+// =============================================================
+//  오디오 워크렛 — Processing 의 FMVoice.render() 를 그대로 옮긴 것
+//
+//  같은 코드를 두 벌 유지하지 않으려고 구조를 맞춰 두었다. 변수 이름과
+//  계산 순서가 .pde 쪽과 같으므로 한쪽을 고치면 다른 쪽도 같은 자리를
+//  고치면 된다.
+//
+//  · 오퍼레이터 6개를 워크렛 하나 안에서 샘플 단위로 계산한다.
+//    노드 6개로 쪼개면 피드백 루프와 임의 배선을 만들 수 없다.
+//  · 위상 변조(PM). 주파수가 아니라 위상에 더하므로 깊게 흔들어도
+//    음정이 밀리지 않는다.
+//  · 평가는 번호 내림차순(Op6 → Op1). DX7의 32개 알고리즘 모두
+//    모듈레이터의 번호가 캐리어보다 크므로 이 순서면 정렬이 끝난다.
+// =============================================================
+const WORKLET_SRC = `
+const TAU = Math.PI * 2, TBL = 4096, NOP = 6, POLY = 8, SCOPE_N = 1024;
+const SIN = new Float32Array(TBL + 1);
+for (let i = 0; i <= TBL; i++) SIN[i] = Math.sin(TAU * i / TBL);
+
+function sinT(t) {
+  let x = t - Math.floor(t);
+  if (!(x >= 0 && x < 1)) x = 0;      // NaN·Inf 를 한 번에 거른다
+  const f = x * TBL;
+  let i = f | 0;
+  if (i >= TBL) i = TBL - 1;
+  return SIN[i] + (SIN[i + 1] - SIN[i]) * (f - i);
+}
+
+// 엔벨로프: 모양(ADSR)은 음색이라 모두가 함께 쓰고, 진행 상태만 음마다 따로.
+class EnvState {
+  constructor() { this.stage = 0; this.v = 0; }
+  trigger() { this.stage = 1; }
+  release() { if (this.stage !== 0) this.stage = 4; }
+  next(sr, a, d, s, r) {
+    switch (this.stage) {
+      case 1:
+        this.v += 1000 / (Math.max(0.5, a) * sr);
+        if (this.v >= 1) { this.v = 1; this.stage = 2; }
+        break;
+      case 2:
+        this.v -= (1 - s) * 1000 / (Math.max(0.5, d) * sr);
+        if (this.v <= s) { this.v = s; this.stage = 3; }
+        break;
+      case 3: break;
+      case 4:
+        this.v -= 1000 / (Math.max(0.5, r) * sr);
+        if (this.v <= 0) { this.v = 0; this.stage = 0; }
+        break;
+      default: this.v = 0;
+    }
+    return this.v;
+  }
+}
+
+class Note {
+  constructor() {
+    this.phase = new Float64Array(NOP);
+    this.out = new Float32Array(NOP);
+    this.p1  = new Float32Array(NOP);
+    this.p2  = new Float32Array(NOP);
+    this.st  = []; for (let i = 0; i < NOP; i++) this.st.push(new EnvState());
+    this.freq = 220; this.freqCur = 220;
+    this.midi = -1; this.held = false; this.on = false; this.bornAt = 0;
+  }
+}
+
+class FMProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    const z = () => new Float32Array(NOP);
+    this.ratio = z(); this.index = z(); this.amp = z(); this.fixedHz = z();
+    this.fixedMode = new Uint8Array(NOP);
+    this.ea = z(); this.ed = z(); this.es = z(); this.er = z();
+    this.cRatio = z(); this.cIndex = z(); this.cAmp = z(); this.cFixedHz = z();
+    for (let i = 0; i < NOP; i++) {
+      this.ratio[i] = 1; this.cRatio[i] = 1; this.fixedHz[i] = 220; this.cFixedHz[i] = 220;
+      this.ea[i] = 5; this.ed[i] = 1; this.es[i] = 1; this.er[i] = 200;
+    }
+    this.amp[0] = 1;
+    this.mod = [[1], [], [], [], [], []];
+    this.carriers = [0];
+    this.fbOp = 5;
+
+    this.notes = []; for (let v = 0; v < POLY; v++) this.notes.push(new Note());
+    this.noteClock = 0;
+
+    this.base = 220; this.fb = 0; this.fbCur = 0;
+    this.master = 0.24; this.gain = 1; this.gainCur = 1;
+    this.duck = 1; this.duckCur = 1;
+    this.vsCur = 1;
+    this.retrigMs = 0; this.retrigCount = 0; this.retrigPhase = 0;
+    this.lp1 = 0; this.lp2 = 0;
+    this.LP_K = 0.52; this.sm = 0.0015;
+
+    this.scope = new Float32Array(SCOPE_N); this.scopeW = 0;
+    this.opEnv = new Float32Array(NOP);
+    this.tick = 0;
+    this.alive = true;
+
+    this.port.onmessage = (e) => this.onMsg(e.data);
+  }
+
+  onMsg(m) {
+    if (m.t === 'p') {                    // 파라미터
+      const o = m.ops;
+      for (let i = 0; i < NOP; i++) {
+        this.ratio[i] = o.ratio[i]; this.index[i] = o.index[i]; this.amp[i] = o.amp[i];
+        this.fixedHz[i] = o.fixedHz[i]; this.fixedMode[i] = o.fixedMode[i];
+        this.ea[i] = o.a[i]; this.ed[i] = o.d[i]; this.es[i] = o.s[i]; this.er[i] = o.r[i];
+      }
+      this.mod = m.mod; this.carriers = m.carriers;
+      this.base = m.base; this.fb = m.fb; this.gain = m.gain;
+      this.duck = m.duck; this.retrigMs = m.retrigMs;
+    } else if (m.t === 'on')   this.noteOnMidi(m.midi);
+    else if (m.t === 'off')    this.noteOffMidi(m.midi);
+    else if (m.t === 'hold')   this.holdOn();
+    else if (m.t === 'unhold') this.holdOff();
+    else if (m.t === 'alloff') this.allOff();
+    else if (m.t === 'bye')    this.alive = false;
+  }
+
+  midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  // 퀘스트의 지속음. 늘 0번 자리를 쓴다.
+  holdOn() {
+    const n = this.notes[0];
+    n.midi = -1; n.freq = this.base; n.held = true;
+    for (let i = 0; i < NOP; i++) n.st[i].trigger();
+    n.on = true;
+  }
+  holdOff() {
+    const n = this.notes[0];
+    if (n.midi >= 0) return;
+    n.held = false;
+    for (let i = 0; i < NOP; i++) n.st[i].release();
+  }
+
+  // 빈 자리 → 손을 뗀 것 중 가장 오래된 것 → 가장 오래된 것
+  alloc(midi) {
+    for (const n of this.notes) if (n.midi === midi && n.on) return n;
+    for (const n of this.notes) if (!n.on) return n;
+    let best = null;
+    for (const n of this.notes) { if (n.held) continue; if (!best || n.bornAt < best.bornAt) best = n; }
+    if (best) return best;
+    best = this.notes[0];
+    for (const n of this.notes) if (n.bornAt < best.bornAt) best = n;
+    return best;
+  }
+
+  noteOnMidi(midi) {
+    const n = this.alloc(midi);
+    n.midi = midi; n.freq = this.midiHz(midi); n.freqCur = n.freq;
+    n.held = true; n.bornAt = ++this.noteClock;
+    for (let i = 0; i < NOP; i++) n.st[i].trigger();
+    n.on = true;
+  }
+  noteOffMidi(midi) {
+    for (const n of this.notes) if (n.midi === midi && n.held) {
+      n.held = false;
+      for (let i = 0; i < NOP; i++) n.st[i].release();
+    }
+  }
+  allOff() {
+    for (const n of this.notes) {
+      n.held = false;
+      for (let i = 0; i < NOP; i++) n.st[i].release();
+    }
+  }
+
+  process(_in, outputs) {
+    const sr = sampleRate;
+    const L = outputs[0][0], R = outputs[0][1];
+    const N = L.length;
+    const sm = this.sm;
+    const cr = this.carriers, md = this.mod, fo = this.fbOp;
+
+    const rt = this.retrigMs > 0 ? (this.retrigMs * sr / 1000) | 0 : 0;
+    const q = this.notes[0];
+    if (q.midi < 0) q.freq = this.base;
+
+    let act = 0;
+    for (const n of this.notes) if (n.on) act++;
+    const vsTarget = 1 / Math.sqrt(Math.max(1, act));
+
+    for (let s = 0; s < N; s++) {
+      this.fbCur   += (this.fb    - this.fbCur)   * sm;
+      this.gainCur += (this.gain  - this.gainCur) * sm;
+      this.duckCur += (this.duck  - this.duckCur) * 0.0008;
+      this.vsCur   += (vsTarget   - this.vsCur)   * 0.00035;
+
+      // 음색 쪽 보간은 샘플당 한 번. 여덟 음이 같은 값을 쓴다.
+      for (let i = 0; i < NOP; i++) {
+        this.cIndex[i]   += (this.index[i]   - this.cIndex[i])   * sm;
+        this.cAmp[i]     += (this.amp[i]     - this.cAmp[i])     * sm;
+        this.cRatio[i]   += (this.ratio[i]   - this.cRatio[i])   * sm;
+        this.cFixedHz[i] += (this.fixedHz[i] - this.cFixedHz[i]) * sm;
+      }
+
+      if (rt > 0) {
+        if (++this.retrigCount >= rt) {
+          this.retrigCount = 0;
+          if (q.midi < 0) { for (let i = 0; i < NOP; i++) q.st[i].trigger(); q.on = true; }
+        }
+        this.retrigPhase = this.retrigCount / rt;
+      } else this.retrigPhase = 0;
+
+      let y = 0;
+      for (let v = 0; v < POLY; v++) {
+        const n = this.notes[v];
+        if (!n.on) continue;
+        n.freqCur += (n.freq - n.freqCur) * sm;
+        let alive = false;
+
+        for (let i = NOP - 1; i >= 0; i--) {
+          let m = 0;
+          const src = md[i];
+          for (let k = 0; k < src.length; k++) m += n.out[src[k]] * this.cIndex[src[k]];
+          if (i === fo && this.fbCur > 0.0001) m += (n.p1[i] + n.p2[i]) * 0.5 * this.fbCur * 6;
+
+          const e = n.st[i].next(sr, this.ea[i], this.ed[i], this.es[i], this.er[i]);
+          if (n.st[i].stage !== 0) alive = true;
+
+          // 핵심 한 줄 — 주파수가 아니라 위상에 더한다
+          const val = sinT(n.phase[i] + m / TAU) * e;
+          n.p2[i] = n.p1[i]; n.p1[i] = val; n.out[i] = val;
+
+          const f = this.fixedMode[i] ? this.cFixedHz[i] : n.freqCur * this.cRatio[i];
+          n.phase[i] += f / sr;
+          if (n.phase[i] >= 1) n.phase[i] -= Math.floor(n.phase[i]);
+        }
+        for (let k = 0; k < cr.length; k++) y += n.out[cr[k]] * this.cAmp[cr[k]];
+        if (!alive) n.on = false;
+      }
+
+      y *= this.master * this.gainCur * this.duckCur * this.vsCur;
+      this.lp1 += (y - this.lp1) * this.LP_K;
+      this.lp2 += (this.lp1 - this.lp2) * this.LP_K;
+      y = this.lp2;
+      y = y * (27 + y * y) / (27 + 9 * y * y);   // 소프트 클립
+
+      L[s] = y; if (R) R[s] = y;
+      this.scope[this.scopeW] = y;
+      this.scopeW = (this.scopeW + 1) & (SCOPE_N - 1);
+    }
+
+    for (let i = 0; i < NOP; i++) {
+      let mx = 0;
+      for (const n of this.notes) if (n.on && n.st[i].v > mx) mx = n.st[i].v;
+      this.opEnv[i] = mx;
+    }
+
+    // 화면용 값은 60분의 1초에 한 번만 보낸다
+    if ((this.tick += N) >= 700) {
+      this.tick = 0;
+      this.port.postMessage({
+        scope: this.scope.slice(), scopeW: this.scopeW,
+        opEnv: this.opEnv.slice(), retrigPhase: this.retrigPhase, held: act
+      });
+    }
+    return this.alive;
+  }
+}
+registerProcessor('fm', FMProcessor);
+`;
+</script>
+<script>
+// =============================================================
+//  FM 합성의 기초 — 웹판
+//  Processing 스케치(Stage1_Envelope.pde)를 캔버스로 옮긴 것.
+//  화면 구성·색·문구·수치는 전부 그대로다. 그리는 방법만 다르다.
+// =============================================================
+const W = 1000, H = 700, TAU = Math.PI * 2;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+// ---------- 팔레트 ----------
+// 밝은 바탕 위의 빛나는 구체. 글자는 또렷하게, 빛은 소리가 있는 곳에만.
+let C_BG = '#F2F3F4', C_INK = '#3B4149', C_INK_SOFT = '#A3A9B1', C_LINE = '#E0E4E8';
+let dark = false;
+function setTheme(d) {
+  dark = d;
+  if (d) { C_BG = '#14161A'; C_INK = '#DDE1E6'; C_INK_SOFT = '#70767F'; C_LINE = '#262B32'; }
+  else   { C_BG = '#F2F3F4'; C_INK = '#3B4149'; C_INK_SOFT = '#A3A9B1'; C_LINE = '#E0E4E8'; }
+  plateDirty = true;
+}
+const C_AMBER = '#DDAE5C', C_WARN = '#C2605A';
+const C_OP_MOD = '#3B6FC4', C_OP_CAR = '#D9533F';
+const C_ORB_LOW = '#D94A3D', C_ORB_HIGH = '#3B7FC4';
+// 배음의 색. 낮은 음에서 높은 음으로 빨강에서 보라까지. 단계 색도 이것을 쓴다.
+const C_PARTIAL = ['#D93A2B', '#E8762A', '#E8B52A', '#4FA64B', '#2E8FBF', '#3B5BC4', '#7B46B5'];
+
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')';
+}
+function mix(h1, h2, t) {
+  const a = parseInt(h1.slice(1), 16), b = parseInt(h2.slice(1), 16);
+  const r = Math.round((a >> 16 & 255) + ((b >> 16 & 255) - (a >> 16 & 255)) * t);
+  const g = Math.round((a >> 8 & 255) + ((b >> 8 & 255) - (a >> 8 & 255)) * t);
+  const c = Math.round((a & 255) + ((b & 255) - (a & 255)) * t);
+  return '#' + ((1 << 24) | (r << 16) | (g << 8) | c).toString(16).slice(1);
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// ---------- 글자 ----------
+// 굵은 쪽은 쓰지 않는다. 크기만으로 위계를 세운다.
+const FONT = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", Pretendard, "Noto Sans KR", sans-serif';
+function font(px) { ctx.font = '400 ' + px + 'px ' + FONT; }
+const F_TITLE = 48, F_BIG = 32, F_MENU = 32, F_MID = 17, F_SMALL = 13;
+function txt(s, x, y, align = 'left', base = 'alphabetic') {
+  ctx.textAlign = align; ctx.textBaseline = base; ctx.fillText(s, x, y);
+}
+const nf = (v, d) => v.toFixed(d);
+
+// ---------- 번지는 것들 ----------
+// Processing 쪽은 부드러운 원 텍스처를 겹쳐 썼다. 캔버스는 그라디언트가
+// 바로 있으므로 그쪽을 쓴다. 결과는 같은 그림이다.
+function orb(x, y, r, col, a) {
+  if (a <= 0 || r <= 0) return;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgba(col, a / 255));
+  g.addColorStop(0.45, rgba(col, a / 255 * 0.42));
+  g.addColorStop(1, rgba(col, 0));
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+}
+// 가로로 눕는 띠. 양끝이 흐려진다.
+function softBand(x, y, w, col, a) {
+  const g = ctx.createLinearGradient(x, 0, x + w, 0);
+  g.addColorStop(0, rgba(col, 0));
+  g.addColorStop(0.5, rgba(col, a / 255));
+  g.addColorStop(1, rgba(col, 0));
+  ctx.fillStyle = g; ctx.fillRect(x, y - 1, w, 3);
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
+  else {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+}
+// 오퍼레이터 칸. 뒤에 빛이 번진다.
+function softBox(cx, cy, w, h, col, a) {
+  for (let i = 3; i >= 1; i--) {
+    ctx.fillStyle = rgba(col, a / 255 * 0.10);
+    rr(cx - w / 2 - i * 4, cy - h / 2 - i * 3, w + i * 8, h + i * 6, (h + i * 6) / 3); ctx.fill();
+  }
+  ctx.fillStyle = rgba(col, a / 255 * 0.22);
+  rr(cx - w / 2, cy - h / 2, w, h, 7); ctx.fill();
+  ctx.strokeStyle = rgba(col, a / 255 * 0.85); ctx.lineWidth = 1.2;
+  rr(cx - w / 2, cy - h / 2, w, h, 7); ctx.stroke();
+}
+// 위아래를 잇는 띠. 작은 구체를 길 위에 늘어놓는다.
+// 네모를 채우면 비스듬히 잇는 자리(한 칸을 둘이 흔드는 경우)에서
+// 네모가 통째로 칠해져 큰 덩어리가 생긴다.
+function softVLink(x1, y1, x2, y2, col, a) {
+  const n = 14;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    orb(lerp(x1, x2, t), lerp(y1, y2, t), 17, col, a);
+  }
+}
+// 글자 뒤에 눕는 부드러운 알약
+function softPill(cx, cy, w, h, col, a) {
+  for (let i = 4; i >= 1; i--) {
+    ctx.fillStyle = rgba(col, a / 255 * (0.16 + 0.1 * (4 - i)));
+    rr(cx - w / 2 - i * 2, cy - h / 2 - i, w + i * 4, h + i * 2, (h + i * 2) / 2); ctx.fill();
+  }
+  ctx.fillStyle = rgba(col, a / 255);
+  rr(cx - w / 2, cy - h / 2, w, h, h / 2); ctx.fill();
+}
+// 선 하나를 세 번 겹쳐 그어 빛나게. 화면의 다른 것이 전부 번지는데
+// 선만 칼금이면 거기만 다른 그림에서 온 것처럼 보인다.
+function glowStroke(col, w, a, pass) {
+  if (pass === 0)      { ctx.strokeStyle = rgba(col, a / 255 * 0.10); ctx.lineWidth = w * 5.0; }
+  else if (pass === 1) { ctx.strokeStyle = rgba(col, a / 255 * 0.22); ctx.lineWidth = w * 2.6; }
+  else                 { ctx.strokeStyle = rgba(col, a / 255);        ctx.lineWidth = w; }
+}
+// 꼴찌점들을 이어 긋는다. 바깥 겹은 성기게 — 어차피 번진다.
+function glowPath(pts, col, w, a) {
+  for (let pass = 0; pass < 3; pass++) {
+    glowStroke(col, w, a, pass);
+    const st = pass === 2 ? 1 : 3;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i += st) {
+      if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]); else ctx.lineTo(pts[i][0], pts[i][1]);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last[0], last[1]);
+    ctx.stroke();
+  }
+}
+// 가장자리가 번지는 판. 원본이 구워 두고 색만 입혀 쓰는 그 질감이다.
+// 색마다 한 장씩만 만들어 두고 재사용한다 — 캔버스는 tint 가 없으므로.
+const SLAB_W = 128, SLAB_H = 320;
+const slabCache = new Map();
+let slabBase = null;
+function smooth01(t) { return t * t * (3 - 2 * t); }
+function slabTexFor(col) {
+  if (slabCache.has(col)) return slabCache.get(col);
+  if (!slabBase) {
+    slabBase = document.createElement('canvas');
+    slabBase.width = SLAB_W; slabBase.height = SLAB_H;
+    const g = slabBase.getContext('2d');
+    const img = g.createImageData(SLAB_W, SLAB_H), d = img.data;
+    const fx = SLAB_W * 0.34, fy = SLAB_H * 0.16;
+    for (let y = 0; y < SLAB_H; y++) for (let x = 0; x < SLAB_W; x++) {
+      const ex = clamp(Math.min(x, SLAB_W - 1 - x) / fx, 0, 1);
+      const ey = clamp(Math.min(y, SLAB_H - 1 - y) / fy, 0, 1);
+      const k = (y * SLAB_W + x) * 4;
+      d[k] = d[k + 1] = d[k + 2] = 255;
+      d[k + 3] = smooth01(ex) * smooth01(ey) * 255;
+    }
+    g.putImageData(img, 0, 0);
+  }
+  const c2 = document.createElement('canvas');
+  c2.width = SLAB_W; c2.height = SLAB_H;
+  const g2 = c2.getContext('2d');
+  g2.fillStyle = col; g2.fillRect(0, 0, SLAB_W, SLAB_H);
+  g2.globalCompositeOperation = 'destination-in';
+  g2.drawImage(slabBase, 0, 0);
+  slabCache.set(col, c2);
+  return c2;
+}
+function slabImg(col, a, x, y, w, h) {
+  if (a <= 0 || w <= 0 || h <= 0) return;
+  ctx.globalAlpha = clamp(a / 255, 0, 1);
+  ctx.drawImage(slabTexFor(col), x, y, w, h);
+  ctx.globalAlpha = 1;
+}
+const frosted = c => mix(c, '#FFFFFF', 0.34);
+// 기둥 하나. 뒤에 빛이 번지고 몸통은 가장자리가 흐리다.
+function slab(cx, base, w, h, col, a) {
+  const f = frosted(col);
+  orb(cx, base - h / 2, (w + h) * 0.70, f, a * 0.22);
+  slabImg(f, a, cx - w * 0.72, base - h - w * 0.2, w * 1.44, h + w * 0.4);
+}
+function glowBehind(cx, cy, w, col) { orb(cx, cy, w, col, 70); orb(cx, cy, w * 0.55, col, 55); }
+
+// 진짜 베셀 함수. FM 측파대의 세기가 이것으로 정해진다.
+// '진동하며 번갈아 커진다'가 이 단계의 학습 내용이라 흉내로는 안 된다.
+const FACT = [1];
+for (let i = 1; i < 40; i++) FACT[i] = FACT[i - 1] * i;
+function besselJ(n, x) {
+  let sum = 0;
+  const half = x / 2;
+  for (let k = 0; k < 24; k++)
+    sum += Math.pow(-1, k) * Math.pow(half, 2 * k + n) / (FACT[k] * FACT[k + n]);
+  return sum;
+}
+let orbPhase = 0;
+
+function dashedRing(cx, cy, r, col, a, lw) {
+  ctx.save(); ctx.setLineDash([5, 7]);
+  ctx.strokeStyle = rgba(col, a / 255); ctx.lineWidth = lw;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.stroke();
+  ctx.restore();
+}
+// 소리가 나가는 곳에서 퍼지는 고리
+function emitRings(cx, cy, r0) {
+  for (let k = 0; k < 3; k++) {
+    const t = ((frame * 0.006 + k / 3) % 1);
+    const rr2 = r0 + t * 70;
+    if (cy - rr2 < 58) continue;
+    ctx.strokeStyle = rgba(C_OP_CAR, 0.24 * (1 - t) * (1 - t));
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, rr2, 0, TAU); ctx.stroke();
+  }
+}
+</script>
+<script>
+// =============================================================
+//  상태 — .pde 쪽 전역과 같은 이름을 쓴다
+// =============================================================
+const LOBBY = 0, QUEST = 1, FREE = 2;
+let scene = LOBBY, lobbyCursor = 0, frame = 0;
+
+let questStage = 1, holdFrames = 0, algoMission = 0, towerMission = 0, missionFlash = 0;
+const stageCleared = new Array(8).fill(false);
+const stageDone = new Array(8).fill(false);
+const HOLD_NEED = 60;
+
+let currentAttack = 50, fmIndex = 0, modFreq = 2, fmRatio = 1.41;
+let algo = 14, tower = 1, feedback = 0;
+let matchRate = 0, displayMatchRate = 0, displayAttack = 50;
+
+const MODF_MIN = 2, MODF_MAX = 440, MODF_AUDIO = 20, TARGET_MODF = 220;
+const TARGET_ATTACK = 10, TARGET_INDEX = 80, TARGET_RATIO = 2, TARGET_FB = 70;
+
+const SUPPORTED_ALGOS = [1, 5, 14, 31, 32];
+const MISSION_TARGET = [1, 32, 5];
+const MISSION_LABEL = ['순수 직렬 (CASCADE) 만들기', '순수 병렬 (PARALLEL) 만들기', '하이브리드 (HYBRID) 만들기'];
+const TOWER_TARGET = [2, 3];
+const TOWER_LABEL = ['2단 타워 만들기 (M→C)', '3단 타워 만들기 (M→M→C)'];
+
+// 알고리즘 표. { 오퍼레이터, 가로자리, 층, 흔드는 상대(0=바닥) }
+const ALGO_DATA = {
+  1:  [[1,0,0,0],[2,0,1,1],[3,1,0,0],[4,1,1,3],[5,1,2,4],[6,1,3,5]],
+  5:  [[1,0,0,0],[2,0,1,1],[3,1,0,0],[4,1,1,3],[5,2,0,0],[6,2,1,5]],
+  14: [[1,0,0,0],[2,0,1,1],[3,1,0,0],[4,1,1,3],[5,0.62,2,4],[6,1.38,2,4]],
+  31: [[1,0,0,0],[2,1,0,0],[3,2,0,0],[4,3,0,0],[5,4,0,0],[6,4,1,5]],
+  32: [[1,0,0,0],[2,1,0,0],[3,2,0,0],[4,3,0,0],[5,4,0,0],[6,5,0,0]]
+};
+const algoData = n => ALGO_DATA[n] || ALGO_DATA[32];
+const algoIndex = () => Math.max(0, SUPPORTED_ALGOS.indexOf(algo));
+const algoNext = () => { algo = SUPPORTED_ALGOS[(algoIndex() + 1) % 5]; };
+const algoPrev = () => { algo = SUPPORTED_ALGOS[(algoIndex() + 4) % 5]; };
+function algoName(n) {
+  return { 1: 'ALGO 1 : 순수 직렬 (CASCADE)', 5: 'ALGO 5 : 짝짓기 혼합 (HYBRID)',
+           14: 'ALGO 14 : Y자형 혼합 (HYBRID)', 31: 'ALGO 31 : 거의 병렬 (HYBRID)' }[n]
+         || 'ALGO 32 : 순수 병렬 (PARALLEL)';
+}
+function algoDesc(n) {
+  return { 1: '길게 쌓은 세로 줄기 - 극도의 금속성, 날카로운 타격음',
+           5: '2개씩 짝지어 병렬로 - 피아노, 브라스, 벨',
+           14: '모듈레이터 2개가 동시에 흔든다 - 복잡한 음색',
+           31: '병렬 바탕에 소량 변조 - 질감 살짝 추가' }[n]
+         || '6개 사인파 가산 합성 - 두터운 오르간/패드';
+}
+
+// ---------- 프리플레이 음색 ----------
+let fpRatio = [1, 1, 1, 14, 1, 1];
+let fpLevel = [99, 72, 55, 58, 0, 0];
+let fpA = [2, 1, 2, 1, 2, 2];
+let fpD = [1400, 900, 1600, 180, 1000, 1000];
+let fpS = [0.25, 0, 0.2, 0, 0.3, 0.3];
+let fpR = [500, 400, 500, 200, 400, 400];
+const FP_PARAM = ['비율', '레벨', 'A', 'D', 'S', 'R'];
+const FP_RATIOS = [0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8, 9, 10, 11, 14];
+const FP_ROWS = 7, FP_COMMON = 6;
+let fpOp = 0, fpParam = 0, fpOctave = 4, fpPreset = 0, fpInited = false;
+
+const FP_KEYS = ['a','w','s','e','d','f','t','g','y','h','u','j','k','o','l','p'];
+const FP_CODES = FP_KEYS.map(c => 'Key' + c.toUpperCase());
+const FP_SEMI = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+const FP_WHITE = [0,2,4,5,7,9,11,12,14], FP_BLACK = [1,3,6,8,10,13,15];
+const fpDown = new Array(16).fill(false);
+
+const FP_PRESET_NAME = ['E.PIANO','BELL','BASS','BRASS','GLASS','ORGAN','PLUCK'];
+const FP_PRESETS = [
+  [5, 0,  [1,1,1,14,1,1],      [99,72,55,58,0,0],  [2,1,2,1,2,2],
+          [1400,900,1600,180,1000,1000], [.25,0,.2,0,.3,.3], [500,400,500,200,400,400]],
+  [5, 0,  [1,3.5,1,7,1,11],    [99,78,62,55,40,46],[1,1,1,1,1,1],
+          [3200,1800,2600,1400,3000,1200], [0,0,0,0,0,0], [2200,1200,1800,900,2000,800]],
+  [1, 20, [1,1,1,2,1,1],       [99,80,0,40,0,0],   [1,1,2,1,2,2],
+          [700,260,800,200,800,800], [.45,0,0,0,0,0], [260,180,300,150,300,300]],
+  [14,0,  [1,1,2,1,2,3],       [99,66,52,62,44,38],[70,180,90,220,200,240],
+          [1200,1400,1200,1500,1400,1400], [.8,.62,.7,.58,.55,.5], [320,360,320,380,360,360]],
+  [1, 86, [1,3,1,5,9,2],       [99,70,58,62,54,66],[1,1,1,1,1,1],
+          [2400,1000,2000,700,500,600], [0,0,0,0,0,0], [1600,700,1400,500,400,500]],
+  [32,0,  [1,2,3,4,6,8],       [99,76,58,46,34,26],[2,2,2,2,2,2],
+          [10,10,10,10,10,10], [1,1,1,1,1,1], [140,140,140,140,140,140]],
+  [5, 34, [1,2,1,5,1,1],       [99,74,48,58,0,0],  [1,1,1,1,2,2],
+          [420,160,380,120,400,400], [0,0,0,0,0,0], [220,120,200,100,200,200]]
+];
+function fpLoadPreset(n) {
+  fpPreset = (n + 7) % 7;
+  const d = FP_PRESETS[fpPreset];
+  algo = d[0]; feedback = d[1];
+  fpRatio = d[2].slice(); fpLevel = d[3].slice(); fpA = d[4].slice();
+  fpD = d[5].slice(); fpS = d[6].slice(); fpR = d[7].slice();
+  fpTopoAlgo = -1;
+}
+
+// 누가 누구를 흔드는지는 알고리즘이 바뀔 때만 센다
+let fpTopoAlgo = -1, fpModsTbl = [[],[],[],[],[],[]], fpTgtTbl = [-1,-1,-1,-1,-1,-1];
+function fpBuildTopo() {
+  if (fpTopoAlgo === algo) return;
+  fpTopoAlgo = algo;
+  fpModsTbl = [[],[],[],[],[],[]]; fpTgtTbl = [-1,-1,-1,-1,-1,-1];
+  for (const d of algoData(algo)) {
+    const op = d[0] - 1, tgt = d[3] - 1;
+    fpTgtTbl[op] = tgt;
+    if (tgt >= 0) fpModsTbl[tgt].push(op);
+  }
+}
+const fpModsOf = i => { fpBuildTopo(); return fpModsTbl[i]; };
+const fpTargetOf = i => { fpBuildTopo(); return fpTgtTbl[i]; };
+const fpIsCarrier = i => { fpBuildTopo(); return fpTgtTbl[i] < 0; };
+
+// =============================================================
+//  소리 — 워크렛에 파라미터를 밀어 넣는다
+// =============================================================
+const snd = {
+  ctx: null, node: null, on: false, ready: false, failed: '',
+  scope: new Float32Array(1024), scopeW: 0,
+  opEnv: new Float32Array(6), retrigPhase: 0, held: 0,
+  async start() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') await this.ctx.resume(); this.on = true; return; }
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+    try {
+      await this.ctx.audioWorklet.addModule(url);
+    } catch (e) {
+      // file:// 로 열면 여기서 막힌다. 브라우저가 파일 하나를 하나의
+      // 출처로 보지 않아 워크렛 모듈을 불러오지 못한다.
+      this.failed = location.protocol === 'file:'
+        ? '파일을 직접 열면 브라우저가 소리를 막습니다'
+        : '소리 장치를 열지 못했습니다';
+      this.ctx = null;
+      throw e;
+    }
+    URL.revokeObjectURL(url);
+    this.node = new AudioWorkletNode(this.ctx, 'fm', { outputChannelCount: [2] });
+    this.node.port.onmessage = e => {
+      const d = e.data;
+      this.scope = d.scope; this.scopeW = d.scopeW;
+      this.opEnv = d.opEnv; this.retrigPhase = d.retrigPhase; this.held = d.held;
+    };
+    this.node.connect(this.ctx.destination);
+    this.on = true; this.ready = true;
+    for (const m of this.pending) this.node.port.postMessage(m);
+    this.pending.length = 0;
+  },
+  pending: [],
+  msg(m) {
+    if (this.node && this.on) this.node.port.postMessage(m);
+    else if (m.t !== 'p' && this.pending.length < 16) this.pending.push(m);
+  },
+  noteOn(midi)  { this.msg({ t: 'on', midi }); },
+  noteOff(midi) { this.msg({ t: 'off', midi }); },
+  holdOn()  { this.msg({ t: 'hold' }); },
+  holdOff() { this.msg({ t: 'unhold' }); },
+  allOff()  { this.msg({ t: 'alloff' }); }
+};
+
+// 배선은 알고리즘이 바뀔 때만 다시 짠다
+let wiredAlgo = -1, wiredTower = -1, wiredMod = null, wiredCar = [0];
+function wireFromAlgo(n) {
+  if (n !== wiredAlgo) {
+    wiredAlgo = n; wiredTower = -1;
+    const m = [[],[],[],[],[],[]], car = [];
+    for (const d of algoData(n)) {
+      const op = d[0] - 1, tgt = d[3];
+      if (tgt === 0) car.push(op); else m[tgt - 1].push(op);
+    }
+    wiredMod = m; wiredCar = car;
+  }
+  return { mod: wiredMod, car: wiredCar };
+}
+function wireTower(depth) {
+  if (depth !== wiredTower) {
+    wiredTower = depth; wiredAlgo = -1;
+    const m = [[],[],[],[],[],[]];
+    if (depth >= 2) m[0] = [1];
+    if (depth >= 3) m[1] = [2];
+    wiredMod = m; wiredCar = [0];
+  }
+  return { mod: wiredMod, car: wiredCar };
+}
+
+// 매 프레임 한 번. .pde 의 soundSync() 와 같은 일을 한다.
+const P = { ratio: [], index: [], amp: [], fixedHz: [], fixedMode: [], a: [], d: [], s: [], r: [] };
+function soundSync() {
+  if (!snd.ready || !snd.on) return;
+  for (let i = 0; i < 6; i++) {
+    P.ratio[i] = 1; P.index[i] = 0; P.amp[i] = 0;
+    P.fixedHz[i] = 220; P.fixedMode[i] = 0;
+    P.a[i] = 8; P.d[i] = 1; P.s[i] = 1; P.r[i] = 250;
+  }
+  let base = 220, fb = 0, gain = 1, retrigMs = 0;
+  let popup = false;
+  for (let i = 1; i <= 7; i++) if (stageDone[i]) popup = true;
+  const duck = popup ? 0.316 : 1;
+  let w = { mod: wiredMod || [[1],[],[],[],[],[]], car: [0] };
+
+  if (scene === FREE) {
+    w = wireFromAlgo(algo);
+    for (let i = 0; i < 6; i++) {
+      const lv = clamp(fpLevel[i], 0, 99) / 99;
+      P.ratio[i] = clamp(fpRatio[i], 0.25, 12);
+      P.index[i] = lv * lv * 9;
+      P.a[i] = Math.max(0.5, fpA[i]); P.d[i] = Math.max(1, fpD[i]);
+      P.s[i] = clamp(fpS[i], 0, 1);   P.r[i] = Math.max(1, fpR[i]);
+    }
+    const amp = 1 / Math.sqrt(Math.max(1, w.car.length));
+    for (const c of w.car) P.amp[c] = amp * (clamp(fpLevel[c], 0, 99) / 99);
+    fb = feedback / 127; gain = 0.95;
+  } else if (scene === QUEST) {
+    const st = questStage;
+    if (st === 1) {
+      w = { mod: [[1],[],[],[],[],[]], car: [0] };
+      P.amp[0] = 1; P.ratio[0] = 1;
+      P.fixedMode[1] = 1; P.fixedHz[1] = modFreq; P.index[1] = 2.2;
+    } else if (st === 2) {
+      w = { mod: [[],[],[],[],[],[]], car: [0] };
+      P.amp[0] = 1; P.ratio[0] = 2; P.index[1] = 0;
+      P.a[0] = Math.max(0.5, currentAttack * 10); P.d[0] = 1200; P.s[0] = 0;
+      retrigMs = envPeriod();
+    } else if (st === 3) {
+      w = { mod: [[1],[],[],[],[],[]], car: [0] };
+      P.amp[0] = 1; P.ratio[0] = 1; P.ratio[1] = 1; P.index[1] = fmIndex / 127 * 10;
+    } else if (st === 4) {
+      w = { mod: [[1],[],[],[],[],[]], car: [0] };
+      P.amp[0] = 1; P.ratio[0] = 1; P.ratio[1] = fmRatio; P.index[1] = 5;
+    } else if (st === 5) {
+      w = wireFromAlgo(algo);
+      for (let i = 1; i < 6; i++) { P.ratio[i] = i % 2 === 1 ? 2 : 1; P.index[i] = 3.5; }
+      const amp = 1 / Math.sqrt(Math.max(1, w.car.length));
+      for (const c of w.car) P.amp[c] = amp;
+    } else if (st === 6) {
+      w = wireTower(tower);
+      P.amp[0] = 1;
+      P.ratio[1] = 2; P.index[1] = 4; P.ratio[2] = 3; P.index[2] = 4;
+    } else {
+      w = { mod: [[],[],[],[],[],[]], car: [5] };
+      P.amp[5] = 1; P.ratio[5] = 1; fb = feedback / 127;
+    }
+  }
+  snd.msg({ t: 'p', ops: P, mod: w.mod, carriers: w.car, base, fb, gain, duck, retrigMs });
+}
+</script>
+<script>
+// =============================================================
+//  판 — 내용이 올라가는 둥근 네모와 그 바깥의 색
+//  바깥 색은 '지금 어디에 있는가'를 말한다. 퀘스트는 단계마다
+//  빨강에서 보라까지, 프리플레이는 검정.
+// =============================================================
+const PLATE_M = 14, PLATE_R = 26, PLATE_IN = 10, PLATE_BAND = 38;
+let tintCur = [233, 235, 237], plateMask = null, plateTint = null, plateDirty = true, lastTintKey = '';
+
+function stageColor() { return C_PARTIAL[clamp(questStage - 1, 0, 6)]; }
+function sceneTint() {
+  if (scene === QUEST) return stageColor();
+  if (scene === FREE)  return dark ? '#4A5058' : '#15171B';
+  return dark ? '#3A4049' : '#B9BEC5';
+}
+
+// 픽셀마다 둥근 네모까지의 거리를 재서 알파를 넣는다. 둥근 네모를 여러 겹
+// 겹쳐 긋는 방식으로는 겹치는 자리마다 알파가 더해져 줄무늬가 생긴다.
+function makePlateMask() {
+  plateMask = document.createElement('canvas');
+  plateMask.width = W; plateMask.height = H;
+  const c2 = plateMask.getContext('2d');
+  const img = c2.createImageData(W, H), d = img.data;
+  const cx = W / 2, cy = H / 2, hx = cx - PLATE_M - PLATE_R, hy = cy - PLATE_M - PLATE_R;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const qx = Math.abs(x + 0.5 - cx) - hx, qy = Math.abs(y + 0.5 - cy) - hy;
+    const ax = Math.max(qx, 0), ay = Math.max(qy, 0);
+    const dist = Math.hypot(ax, ay) + Math.min(Math.max(qx, qy), 0) - PLATE_R;
+    const f = clamp((dist + PLATE_IN) / (PLATE_IN + PLATE_M), 0, 1);
+    const k = (y * W + x) * 4;
+    d[k] = d[k + 1] = d[k + 2] = 255;
+    d[k + 3] = (235 * Math.pow(f, 1.9)) | 0;
+  }
+  c2.putImageData(img, 0, 0);
+  plateTint = document.createElement('canvas');
+  plateTint.width = W; plateTint.height = H;
+}
+
+function drawPlate() {
+  const t = sceneTint(), n = parseInt(t.slice(1), 16);
+  tintCur[0] = lerp(tintCur[0], n >> 16 & 255, 0.08);
+  tintCur[1] = lerp(tintCur[1], n >> 8 & 255, 0.08);
+  tintCur[2] = lerp(tintCur[2], n & 255, 0.08);
+
+  ctx.fillStyle = C_BG; ctx.fillRect(0, 0, W, H);
+  if (!plateMask) makePlateMask();
+
+  const key = (tintCur[0] | 0) + ',' + (tintCur[1] | 0) + ',' + (tintCur[2] | 0);
+  if (key !== lastTintKey || plateDirty) {
+    lastTintKey = key; plateDirty = false;
+    const g = plateTint.getContext('2d');
+    g.globalCompositeOperation = 'source-over';
+    g.clearRect(0, 0, W, H);
+    g.fillStyle = 'rgb(' + key + ')';
+    g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(plateMask, 0, 0);
+  }
+  // 가운데는 전부 투명이다. 네 변의 띠만 그린다.
+  const b = PLATE_BAND;
+  ctx.drawImage(plateTint, 0, 0, W, b, 0, 0, W, b);
+  ctx.drawImage(plateTint, 0, H - b, W, b, 0, H - b, W, b);
+  ctx.drawImage(plateTint, 0, b, b, H - b * 2, 0, b, b, H - b * 2);
+  ctx.drawImage(plateTint, W - b, b, b, H - b * 2, W - b, b, b, H - b * 2);
+}
+
+// =============================================================
+//  단계 탭
+// =============================================================
+const TAB_NAME = ['HOME', '변조 주파수', '엔벨로프', '변조 지수', '주파수 비', '알고리즘', '타워', '피드백'];
+const TAB_Y = 26, TAB_H = 24, TAB_X = 48, TAB_W = 904, TAB_HOME_W = 72, TAB_GAP = 20;
+const TAB_CW = (TAB_W - TAB_HOME_W - TAB_GAP) / 7;
+const tabX = i => i === 0 ? TAB_X : TAB_X + TAB_HOME_W + TAB_GAP + (i - 1) * TAB_CW;
+const tabW = i => i === 0 ? TAB_HOME_W : TAB_CW;
+function overTab(i) {
+  const x = tabX(i);
+  return mx >= x && mx < x + tabW(i) - 3 && my >= TAB_Y && my < TAB_Y + TAB_H;
+}
+// 이름이 칸보다 길면 글자를 줄여서라도 자르지 않는다
+function tabLabel(s, x, y, w) {
+  font(F_SMALL);
+  let tw = ctx.measureText(s).width;
+  if (tw > w - 8) font(F_SMALL * (w - 8) / tw);
+  txt(s, x, y, 'center', 'middle');
+  font(F_SMALL);
+}
+function drawHomeTab() {
+  const x = TAB_X + TAB_HOME_W / 2, over = overTab(0);
+  if (over) softPill(x, TAB_Y + 12, TAB_HOME_W - 8, 22, C_AMBER, 40);
+  ctx.fillStyle = over ? C_AMBER : C_INK_SOFT;
+  tabLabel('< HOME', x, TAB_Y + 12, TAB_HOME_W);
+}
+function drawStageTabs() {
+  drawHomeTab();
+  for (let i = 1; i <= 7; i++) {
+    const x = tabX(i) + TAB_CW / 2, cy = TAB_Y + 12;
+    const cur = i === questStage, done = stageCleared[i];
+    if (cur) softPill(x, cy, TAB_CW - 14, 22, C_PARTIAL[(i - 1) % 7], 52);
+    else if (overTab(i)) softPill(x, cy, TAB_CW - 14, 22, C_INK_SOFT, 26);
+    ctx.fillStyle = cur ? C_INK : C_INK_SOFT;
+    tabLabel(i + '  ' + TAB_NAME[i], x, cy, TAB_CW);
+    if (done && !cur) {
+      ctx.fillStyle = rgba(C_AMBER, 0.67);
+      ctx.beginPath(); ctx.arc(x, TAB_Y + TAB_H + 1, 2, 0, TAU); ctx.fill();
+    }
+  }
+}
+function gotoStage(i) {
+  for (let k = 1; k <= 7; k++) stageDone[k] = false;
+  questStage = i; holdFrames = 0; displayMatchRate = 0; missionFlash = 0;
+}
+function miniHeader(no, sub) {
+  drawStageTabs();
+  font(F_MID); ctx.fillStyle = C_INK;
+  txt(no, 48, 76, 'left');
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt(sub, 48 + ctx.measureText(no).width + 44, 76, 'left');
+  ctx.fillStyle = C_INK_SOFT;
+  txt('일치 ' + Math.round(displayMatchRate) + '%', 952, 76, 'right');
+  softBand(48, 88, 904, C_INK_SOFT, 26);
+}
+
+// ---------- 일치율 ----------
+function calcMatch() {
+  switch (scene === QUEST ? questStage : 0) {
+    case 1: { const e = Math.abs(Math.log(modFreq / TARGET_MODF) / Math.log(2));
+              return clamp(100 - e * 150, 0, 100); }
+    case 2: return clamp(100 - Math.abs(currentAttack - TARGET_ATTACK) * 10, 0, 100);
+    case 3: return clamp(100 - Math.abs(fmIndex - TARGET_INDEX) * 2, 0, 100);
+    case 4: return clamp(100 - Math.abs(fmRatio - TARGET_RATIO) * 100, 0, 100);
+    case 5: return algo === MISSION_TARGET[algoMission] ? 100 : 0;
+    case 6: return tower === TOWER_TARGET[towerMission] ? 100 : 0;
+    case 7: return clamp(100 - Math.abs(feedback - TARGET_FB) * 2, 0, 100);
+    default: return 0;
+  }
+}
+
+// ---------- 엔벨로프 시계 (2단계) ----------
+const ENV_DECAY = 1200, ENV_GAP = 400;
+const envPeriod = () => Math.max(20, currentAttack * 10) + ENV_DECAY + ENV_GAP;
+function envAt(t, atk) {
+  atk = Math.max(20, atk);
+  return t < atk ? t / atk : Math.max(0, 1 - (t - atk) / ENV_DECAY);
+}
+let envPhase = 0;
+
+// =============================================================
+//  [장면] 로비
+// =============================================================
+const LOBBY_ITEM = ['QUEST', 'FREE PLAY'];
+const LOBBY_SUB = ['일곱 단계를 차례로', '마음대로 만들어보기'];
+// 가만히 떠 있기만 하면 무엇인지 알 수 없다. 마우스로 밀면 흩어지고
+// 손을 떼면 제자리로 돌아온다. 읽는 동안 만지작거릴 거리를 둔다.
+const CB = 7;
+const cbx = new Float32Array(CB), cby = new Float32Array(CB);
+const cvx = new Float32Array(CB), cvy = new Float32Array(CB);
+const chx = new Float32Array(CB), chy = new Float32Array(CB);
+let clearStageShown = -1;
+
+function initClearBlobs(ox, oy, orr) {
+  for (let k = 0; k < CB; k++) {
+    const a = TAU * (k * 0.618), d = orr * 0.44 * ((k + 1) / CB);
+    chx[k] = ox + Math.cos(a) * d; chy[k] = oy + Math.sin(a) * d;
+    cbx[k] = chx[k]; cby[k] = chy[k];
+    cvx[k] = 0; cvy[k] = 0;
+  }
+}
+function updateClearBlobs() {
+  for (let k = 0; k < CB; k++) {
+    cvx[k] += (chx[k] - cbx[k]) * 0.012;      // 제자리로 돌아가려는 힘
+    cvy[k] += (chy[k] - cby[k]) * 0.012;
+    const dx = cbx[k] - mx, dy = cby[k] - my;
+    const d = Math.max(Math.hypot(dx, dy), 1);
+    if (d < 190) {                             // 마우스가 가까우면 밀려난다
+      const f = (1 - d / 190) * 2.6;
+      cvx[k] += dx / d * f; cvy[k] += dy / d * f;
+    }
+    cvx[k] *= 0.90; cvy[k] *= 0.90;
+    cbx[k] += cvx[k]; cby[k] += cvy[k];
+  }
+}
+function drawLobby() {
+  const ox = 690, oy = 330, orr = 150;
+  if (clearStageShown !== 0) { initClearBlobs(ox, oy, orr); clearStageShown = 0; }
+  updateClearBlobs();
+  for (let k = 0; k < CB; k++)
+    orb(cbx[k], cby[k], orr * (0.88 - 0.05 * k), C_PARTIAL[k], 108 - k * 7);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('FM SYNTHESIS', 80, 98);
+  font(F_TITLE); ctx.fillStyle = C_INK; txt('FM 합성의 기초', 80, 162);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('흔들리는 소리로 음색을 만드는 법을 손으로 익힙니다', 80, 202);
+
+  for (let i = 0; i < 2; i++) {
+    const iy = 300 + i * 96, sel = lobbyCursor === i;
+    if (sel) orb(190, iy + 14, 300, C_AMBER, 26 + 30 * (0.5 + 0.5 * Math.sin(frame * 0.045)));
+    font(F_MENU);
+    // 고른 쪽은 먹색이 아니라 옅은 황토빛. 뒤에 번지는 빛과 같은 색이다.
+    ctx.fillStyle = sel ? C_AMBER : C_INK_SOFT;
+    txt(LOBBY_ITEM[i], 80, iy + 30);
+    font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+    txt(LOBBY_SUB[i], 80, iy + 58);
+  }
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  softBand(80, 540, 300, C_INK_SOFT, 30);
+  txt('↑ ↓ 로 고르고 ENTER 로 시작 — 눌러도 됩니다', 80, 570);
+  txt('1 소리 켜기      3 밝게 어둡게', 80, 592);
+  txt('마우스로 밀어보세요', ox, oy + orr + 54, 'center');
+}
+const overLobbyItem = i => mx >= 60 && mx < 420 && my >= 300 + i * 96 - 10 && my < 300 + i * 96 + 66;
+</script>
+<script>
+// =============================================================
+//  [장면] 퀘스트
+// =============================================================
+function drawQuest() {
+  [drawStage1, drawStage2, drawStage3, drawStage4, drawStage5, drawStage6, drawStage7][questStage - 1]();
+
+  let popup = false;
+  for (let i = 1; i <= 7; i++) if (stageDone[i]) popup = true;
+  if (!popup) {
+    if (matchRate >= 90) holdFrames++; else holdFrames = 0;
+    if (holdFrames >= HOLD_NEED) {
+      holdFrames = 0;
+      if (questStage === 5 && algoMission < 2) { algoMission++; missionFlash = 70; }
+      else if (questStage === 6 && towerMission < 1) { towerMission++; missionFlash = 70; }
+      else { stageDone[questStage] = true; stageCleared[questStage] = true; }
+    }
+  }
+  if (missionFlash > 0) {
+    missionFlash--;
+    const a = clamp(missionFlash / 70, 0, 1);
+    orb(W / 2, 300, 460, C_AMBER, 90 * a);
+    font(F_MID); ctx.fillStyle = rgba(C_AMBER, a);
+    txt('미션 완료 — 다음 미션', W / 2, 300, 'center', 'middle');
+  }
+  for (let i = 1; i <= 7; i++) if (stageDone[i]) drawClearPopup(i);
+
+  const ctrl = ['', '← →  변조 주파수', '← →  어택 시간', '← →  변조 지수', '← →  주파수 비',
+                '← →  알고리즘 바꾸기', '← →  타워 단수', '← →  피드백 양'];
+  font(F_MID); ctx.fillStyle = rgba(C_INK_SOFT, 0.85);
+  txt(ctrl[questStage] + '      마우스 좌우 드래그도 가능', W / 2, H - 44, 'center', 'middle');
+}
+
+// 힌트 한 줄. 가운데 정렬이므로 변하는 숫자를 넣지 않는다.
+// 자릿수가 바뀔 때마다 문장 전체가 좌우로 흔들려 깜빡여 보인다.
+function hintLine(s, ok, y) {
+  font(F_MID);
+  ctx.fillStyle = ok ? C_AMBER : C_INK;
+  txt(s, W / 2, y, 'center', 'middle');
+  if (ok) {
+    const pw = 220, prog = clamp(holdFrames / HOLD_NEED, 0, 1);
+    ctx.fillStyle = rgba(C_AMBER, 0.22); rr(W / 2 - pw / 2, y + 24, pw, 3, 2); ctx.fill();
+    ctx.fillStyle = rgba(C_AMBER, 0.82); rr(W / 2 - pw / 2, y + 24, pw * prog, 3, 2); ctx.fill();
+  }
+}
+
+// ---------- 1단계 : 캐리어와 모듈레이터 ----------
+function drawStage1() {
+  miniHeader('STAGE 01', '— 캐리어와 모듈레이터');
+  const swing = clamp(1 - (Math.log(modFreq / MODF_MIN) / Math.log(30 / MODF_MIN)), 0, 1);
+  const spread = clamp(Math.log(modFreq / MODF_AUDIO) / Math.log(MODF_MAX / MODF_AUDIO), 0, 1);
+  const mv = Math.sin(frame * 0.12 * Math.min(modFreq, 8) / 2);
+  const mx0 = 250, my0 = 250, mr = 46, cx0 = 690, cy0 = 250, cr = 86;
+
+  const msx = mx0 + mv * 26 * swing;
+  for (let i = 3; i >= 1; i--) orb(msx, my0, mr + i * 20, C_OP_MOD, 26 - i * 6);
+  orb(msx, my0, mr, C_OP_MOD, 190);
+  orb(msx - mr * 0.25, my0 - mr * 0.25, mr * 0.55, '#FFFFFF', 90);
+  ctx.strokeStyle = rgba(C_OP_MOD, 0.27); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(mx0 - 26, my0 + mr + 30); ctx.lineTo(mx0 + 26, my0 + mr + 30); ctx.stroke();
+  ctx.fillStyle = rgba(C_OP_MOD, 0.8);
+  ctx.beginPath(); ctx.arc(msx, my0 + mr + 30, 3.5, 0, TAU); ctx.fill();
+
+  font(F_SMALL); ctx.fillStyle = C_INK;
+  txt('MODULATOR  모듈레이터', mx0, my0 + mr + 60, 'center');
+  ctx.fillStyle = C_INK_SOFT;
+  txt('들리지 않습니다', mx0, my0 + mr + 78, 'center');
+  txt('흔드는 소리 · ' + nf(modFreq, 1) + ' Hz', mx0, my0 + mr + 96, 'center');
+  txt(swing > 0.35 ? '좌우로 오간다' : '너무 빨라 눈이 못 쫓는다', mx0, my0 + mr + 114, 'center');
+
+  // ---- 캐리어 ----
+  const lift = mv * swing;
+  const base = mix(C_ORB_LOW, C_ORB_HIGH, 0.5 + lift * 0.5);
+  for (let i = 4; i >= 1; i--) orb(cx0, cy0, cr + i * 22, base, 22 - i * 4);
+  const np = 1 + (spread * 6 | 0);
+  for (let k = 0; k < np; k++) {
+    const a = TAU * (k * 0.618), d = spread * cr * 0.62 * ((k + 1) / np);
+    orb(cx0 + Math.cos(a) * d, cy0 + Math.sin(a) * d, cr * (0.78 - 0.07 * k),
+        C_PARTIAL[k % 7], 120 - k * 9);
+  }
+  orb(cx0, cy0, cr * 0.92, base, 150);
+  orb(cx0 - cr * 0.22, cy0 - cr * 0.24, cr * 0.5, '#FFFFFF', 105);
+  emitRings(cx0, cy0, cr + 26);
+  const hit = matchRate >= 90;
+  dashedRing(cx0, cy0, cr + 16, hit ? C_AMBER : C_INK_SOFT, hit ? 230 : 95, hit ? 2 : 1);
+
+  // 잇는 선은 캐리어를 다 그린 뒤에. 먼저 그리면 가장자리 마감에 덮인다.
+  ctx.strokeStyle = rgba(C_INK_SOFT, 0.43); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(mx0 + mr + 34, my0); ctx.lineTo(cx0 - cr - 26, my0); ctx.stroke();
+  ctx.fillStyle = rgba(C_INK_SOFT, 0.6);
+  ctx.beginPath(); ctx.moveTo(cx0 - cr - 32, my0 - 5); ctx.lineTo(cx0 - cr - 32, my0 + 5);
+  ctx.lineTo(cx0 - cr - 24, my0); ctx.fill();
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('흔든다', (mx0 + mr + cx0 - cr) / 2, my0 - 14, 'center');
+
+  ctx.fillStyle = C_INK;
+  txt('CARRIER  캐리어', cx0, cy0 + cr + 60, 'center');
+  ctx.fillStyle = C_OP_CAR; txt('여기서 소리가 납니다', cx0, cy0 + cr + 78, 'center');
+  ctx.fillStyle = C_INK_SOFT; txt('220 Hz · 크기는 변하지 않는다', cx0, cy0 + cr + 96, 'center');
+
+  drawModFreqScale(60, 430, 880, 36);
+  drawTraces(60, 492, 880, 54);
+
+  let s, ok = false;
+  if (matchRate >= 90) { s = '들리시나요? 흔들림이 사라지고 새로운 음색이 됐어요. 유지하세요'; ok = true; }
+  else if (modFreq < 8)  s = '흔들리는 게 들리죠? [→] 키를 꾹 누르고 계세요';
+  else if (modFreq < 20) s = '경계예요! 20Hz를 넘으면 귀가 흔들림을 못 쫓습니다. [→] 계속';
+  else if (modFreq < TARGET_MODF) s = '흔들림이 음색으로 바뀌었어요! [→] 220Hz까지 더';
+  else s = '너무 올라갔어요. [←] 키로 220Hz까지 내려볼까요?';
+  hintLine(s, ok, 600);
+}
+function drawModFreqScale(x, y, w, h) {
+  const lg = v => Math.log(v / MODF_MIN) / Math.log(MODF_MAX / MODF_MIN);
+  softBand(x, y + h / 2, w, C_INK_SOFT, 40);
+  const bx = x + w * lg(MODF_AUDIO);
+  ctx.strokeStyle = rgba(C_INK_SOFT, 0.5); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(bx, y + 4); ctx.lineTo(bx, y + h - 4); ctx.stroke();
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('흔들림이 들린다', bx - 8, y + 6, 'right');
+  txt('음색이 바뀐다', bx + 8, y + 6, 'left');
+  const tx = x + w * lg(TARGET_MODF);
+  orb(tx, y + h / 2, 46, C_AMBER, 90);
+  const px = x + w * lg(clamp(modFreq, MODF_MIN, MODF_MAX));
+  orb(px, y + h / 2, 30, C_OP_CAR, 220);
+}
+function drawTraces(x, y, w, h) {
+  const cyc = 26, mc = cyc * modFreq / 220;
+  const p1 = [], p2 = [];
+  for (let i = 0; i <= w; i += 2) {
+    const t = i / w;
+    p1.push([x + i, y + 12 - Math.sin(TAU * mc * t) * 10]);
+    p2.push([x + i, y + 42 - Math.sin(TAU * cyc * t + 2.2 * Math.sin(TAU * mc * t)) * 15]);
+  }
+  glowPath(p1, C_OP_MOD, 1.2, 150);
+  glowPath(p2, C_OP_CAR, 1.2, 190);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('파랑이 높을 때 빨강이 촘촘해진다', x + w, y - 8, 'right');
+}
+
+// ---------- 2단계 : 엔벨로프 ----------
+function drawStage2() {
+  const per = envPeriod();
+  if (snd.ready && snd.on) envPhase = snd.retrigPhase;       // 소리가 켜져 있으면 엔진이 시계다
+  else { envPhase += 16.7 / per; if (envPhase >= 1) envPhase -= 1; }
+  const tms = envPhase * per;
+  const vt = envAt(tms, TARGET_ATTACK * 10), vc = envAt(tms, currentAttack * 10);
+
+  miniHeader('STAGE 02', '— 소리의 시작과 끝');
+  const cx = W / 2, cy = 246, rt = 34 + vt * 118, rc = 34 + vc * 118;
+  dashedRing(cx, cy, rt, C_AMBER, 70 + vt * 150, 1.5);
+  const base = mix(C_ORB_LOW, C_ORB_HIGH, 0.35);
+  for (let i = 3; i >= 1; i--) orb(cx, cy, rc + i * 20, base, (18 - i * 4) * vc);
+  orb(cx, cy, rc, base, 200 * vc);
+  orb(cx - rc * 0.22, cy - rc * 0.24, rc * 0.5, '#FFFFFF', 110 * vc);
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('고리에 맞춰 함께 피어나면 맞는 거예요', cx, cy + 176, 'center');
+  txt('어택  ATTACK', 48, 208);
+  font(F_BIG); ctx.fillStyle = C_INK; txt(Math.round(currentAttack * 10) + ' ms', 48, 250);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('목표', 48, 278);
+  orb(110, 302, 150, stageColor(), 70);
+  font(F_BIG); ctx.fillStyle = stageColor(); txt(Math.round(TARGET_ATTACK * 10) + ' ms', 48, 320);
+
+  drawEnvCurves(60, 430, 880, 76, tms, per);
+  const diff = currentAttack - TARGET_ATTACK;
+  const ok = Math.abs(diff) <= 1;
+  hintLine(ok ? '맞았어요! 이대로 유지하세요'
+              : diff > 0 ? '지금은 너무 느리게 차올라요. [←] 로 줄여보세요'
+                         : '지금은 너무 빨리 터져요. [→] 로 늘려보세요', ok, 600);
+}
+function drawEnvCurves(x, y, w, h, tms, per) {
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('소리 하나의 모양', x, y - 8);
+  txt('차오르는 속도가 악기의 성격을 정합니다', x + w, y - 8, 'right');
+  ctx.strokeStyle = C_LINE; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x, y + h); ctx.lineTo(x + w, y + h); ctx.stroke();
+  const a = [], b = [];
+  for (let i = 0; i <= w; i += 3) {
+    a.push([x + i, y + h - envAt(i / w * per, TARGET_ATTACK * 10) * h]);
+    b.push([x + i, y + h - envAt(i / w * per, currentAttack * 10) * h]);
+  }
+  glowPath(a, C_AMBER, 1.2, 120);
+  glowPath(b, C_OP_CAR, 1.8, 220);
+  const px = x + w * (tms / per);
+  ctx.strokeStyle = rgba(C_INK, 0.27); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(px, y - 2); ctx.lineTo(px, y + h); ctx.stroke();
+}
+</script>
+<script>
+// ---------- 3단계 : 변조 지수 ----------
+function drawStage3() {
+  const idxNow = fmIndex / 127 * 10, idxTgt = TARGET_INDEX / 127 * 10;
+  const over = fmIndex > 100;
+  const amt = clamp(idxNow / 10, 0, 1), tgt = clamp(idxTgt / 10, 0, 1);
+  miniHeader('STAGE 03', '— 얼마나 세게 흔드는가');
+
+  const wx = 120, ww = 310, wy = 228;
+  const amp = amt * 56, tAmp = tgt * 56;
+  const cx = 600, cy = 220, cr = 54;
+  orbPhase += 0.0045; if (orbPhase >= 1) orbPhase -= 1;
+
+  // 목표 높이. 딱 떨어지는 선 대신 번지는 띠로 둔다 — 화면의 다른 요소가
+  // 전부 흐릿한데 여기만 제도용 선이면 눈에 걸린다.
+  softBand(wx, wy - tAmp, ww, C_AMBER, 90);
+  softBand(wx, wy + tAmp, ww, C_AMBER, 90);
+  softBand(wx - 10, wy, ww + 20, C_INK_SOFT, 36);
+
+  const wp = [];
+  for (let i = 0; i <= ww; i += 2)
+    wp.push([wx + i, wy - Math.sin(TAU * (i / ww * 2.5 - orbPhase)) * amp]);
+  glowPath(wp, over ? C_WARN : C_OP_MOD, 2, 210);
+
+  const ox = wx + ww * 0.5, mv = Math.sin(TAU * (1.25 - orbPhase));
+  const oy = wy - mv * amp, mr = 24;
+  for (let i = 3; i >= 1; i--) orb(ox, oy, mr + i * 13, C_OP_MOD, 22 - i * 5);
+  orb(ox, oy, mr, over ? C_WARN : C_OP_MOD, 200);
+  orb(ox - mr * 0.25, oy - mr * 0.25, mr * 0.55, '#FFFFFF', 95);
+
+  font(F_SMALL); ctx.fillStyle = C_INK;
+  txt('MODULATOR  모듈레이터', wx + ww / 2, wy + 88, 'center');
+  ctx.fillStyle = C_INK_SOFT;
+  txt('들리지 않습니다. 캐리어를 흔들 뿐입니다', wx + ww / 2, wy + 106, 'center');
+
+  // 미는 방향
+  softBand(wx + ww + 26, wy, cx - cr - 18 - (wx + ww + 26), C_OP_MOD, 55);
+
+  const lift = mv * amt;
+  const base = over ? C_WARN : mix(C_ORB_LOW, C_ORB_HIGH, 0.5 + lift * 0.5);
+  for (let i = 3; i >= 1; i--) orb(cx, cy, cr + i * 20, base, 18 - i * 4);
+  const np = 1 + (amt * 6 | 0);
+  for (let k = 0; k < np; k++) {
+    const a = TAU * (k * 0.618) + (over ? Math.sin(frame * 0.3 + k) * 0.4 : 0);
+    const d = amt * cr * 0.9 * ((k + 1) / np);
+    orb(cx + Math.cos(a) * d, cy + Math.sin(a) * d, cr * (0.82 - 0.07 * k),
+        over ? C_WARN : C_PARTIAL[k % 7], 120 - k * 9);
+  }
+  orb(cx, cy, cr * 0.9, base, 135);
+  orb(cx - cr * 0.22, cy - cr * 0.24, cr * 0.5, '#FFFFFF', 100);
+  emitRings(cx, cy, cr + 22);
+  font(F_SMALL); ctx.fillStyle = C_INK; txt('CARRIER  캐리어', cx, wy + 88, 'center');
+  ctx.fillStyle = C_OP_CAR; txt('여기서 소리가 납니다', cx, wy + 106, 'center');
+
+  drawPartialBars(120, 520, 760, idxNow, idxTgt, over);
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('변조 지수  MOD INDEX', 48, 122);
+  font(F_BIG); ctx.fillStyle = over ? C_WARN : C_INK; txt(Math.round(fmIndex) + '', 48, 164);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('목표', 952, 122, 'right');
+  glowBehind(916, 158, 120, stageColor());
+  font(F_BIG); ctx.fillStyle = stageColor(); txt(TARGET_INDEX + '', 952, 164, 'right');
+
+  const hit = Math.abs(fmIndex - TARGET_INDEX) <= 5;
+  hintLine(over ? '너무 세게 흔들고 있어요. 소리가 깨집니다. [←] 로 줄이세요'
+         : hit ? '맞았어요. 이대로 유지하세요'
+         : fmIndex < TARGET_INDEX ? '더 세게 흔들어보세요. 배음이 늘어납니다. [→]'
+                                  : '조금 지나쳤어요. [←] 로 살짝 줄여보세요', hit, 620);
+}
+// 배음 기둥. 고르게 자라지 않고 각각 커졌다 작아진다 — FM 의 핵심 성질.
+function drawPartialBars(x, y, w, idxNow, idxTgt, over) {
+  const N = 8, gap = w / (N - 1), bw = 22, hmax = 150;
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('세게 흔들수록 배음이 늘어납니다', x, y - hmax - 14);
+  softBand(x - 24, y, w + 48, C_INK_SOFT, 34);
+  for (let k = 0; k < N; k++) {
+    const px = x + k * gap;
+    const hn = Math.abs(besselJ(k, idxNow)) * hmax;
+    const ht = Math.abs(besselJ(k, idxTgt)) * hmax;
+    const c = over ? C_WARN : mix(C_OP_CAR, C_ORB_HIGH, k / (N - 1));
+    if (hn > 2) slab(px, y, bw, hn, c, 150);
+    softBand(px - bw / 2 - 9, y - ht, bw + 18, C_AMBER, 120);
+    ctx.fillStyle = C_INK_SOFT; font(F_SMALL);
+    txt(220 * (k + 1) + '', px, y + 22, 'center');
+  }
+  ctx.fillStyle = C_INK_SOFT;
+  txt('Hz', x + w + 30, y + 22);
+  txt('배음은 캐리어 ± 모듈레이터 간격으로 생깁니다', x, y + 46);
+  txt('고르게 늘지 않고 각각 커졌다 작아집니다', x + w, y + 46, 'right');
+}
+
+// ---------- 4단계 : 주파수 비 ----------
+function drawStage4() {
+  miniHeader('STAGE 04', '— 두 소리의 주파수 비');
+  const fc = 220, fm = fc * fmRatio, I = 5;
+  const whole = Math.abs(fmRatio - Math.round(fmRatio)) < 0.03;
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('CARRIER  캐리어', 48, 138);
+  font(F_BIG); ctx.fillStyle = C_INK; txt(Math.round(fc) + ' Hz', 48, 180);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('MODULATOR  모듈레이터', 280, 138);
+  font(F_BIG); ctx.fillStyle = C_INK; txt(nf(fm, 1) + ' Hz', 280, 180);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('캐리어의 몇 배인가', 540, 138);
+  font(F_BIG); ctx.fillStyle = whole ? C_AMBER : C_INK; txt(nf(fmRatio, 2) + ' 배', 540, 180);
+  font(F_SMALL); ctx.fillStyle = whole ? C_AMBER : C_INK_SOFT;
+  txt(whole ? '딱 떨어집니다 — 정수비' : '딱 떨어지지 않습니다', 540, 210);
+  ctx.fillStyle = C_INK_SOFT; txt('목표', 952, 218, 'right');
+  glowBehind(884, 254, 180, stageColor());
+  font(F_BIG); ctx.fillStyle = stageColor(); txt('2.00 배', 952, 260, 'right');
+
+  drawHarmonicGrid(110, 480, 780, fc, fm, I);
+  const hit = Math.abs(fmRatio - TARGET_RATIO) <= 0.1;
+  hintLine(hit ? '맞았어요. 배음이 전부 선 위에 올라앉았습니다. 유지하세요'
+         : fmRatio < TARGET_RATIO ? '모듈레이터를 캐리어의 딱 2배로 맞춰보세요. [→]'
+                                  : '조금 지나쳤어요. [←] 로 줄여보세요', hit, 620);
+}
+// 옅은 세로선이 배음 자리. 측파대가 그 위에 올라앉으면 선이 켜진다.
+function drawHarmonicGrid(x, y, w, fc, fm, I) {
+  const FMAX = 2200, NL = Math.floor(FMAX / 220);
+  const occupied = new Array(NL + 2).fill(false);
+  let aligned = 0, total = 0;
+  for (let k = 0; k <= 7; k++) {
+    if (Math.abs(besselJ(k, I)) < 0.03) continue;
+    for (let sgn = -1; sgn <= 1; sgn += 2) {
+      if (k === 0 && sgn < 0) continue;
+      const f = Math.abs(fc + sgn * k * fm);
+      if (f > FMAX || f < 8) continue;
+      total++;
+      const n = Math.round(f / 220);
+      if (Math.abs(f - n * 220) < 11 && n >= 1) { occupied[n] = true; aligned++; }
+    }
+  }
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('옅은 세로선이 배음 자리입니다', x, y - 172);
+  // 판 색을 노란색으로 바꾸지 않는 이유는, 노란색이 화면 다른 곳에서
+  // '목표'를 뜻하기 때문이다. 한 색이 두 가지 의미를 가지면 안 된다.
+  for (let n = 1; n <= NL; n++) {
+    const px = x + w * (n * 220) / FMAX;
+    slabImg(occupied[n] ? C_AMBER : C_INK_SOFT, occupied[n] ? 110 : 40, px - 9, y - 166, 18, 172);
+    ctx.fillStyle = occupied[n] ? C_AMBER : rgba(C_INK_SOFT, 0.6);
+    txt(n * 220 + '', px, y + 24, 'center');
+  }
+  softBand(x - 20, y, w + 40, C_INK_SOFT, 34);
+  // 색은 음높이에 따라 정해지고, 정렬 여부로 바뀌지 않는다
+  for (let k = 0; k <= 7; k++) {
+    const amp = Math.abs(besselJ(k, I));
+    if (amp < 0.03) continue;
+    for (let sgn = -1; sgn <= 1; sgn += 2) {
+      if (k === 0 && sgn < 0) continue;
+      const f = Math.abs(fc + sgn * k * fm);
+      if (f > FMAX || f < 8) continue;
+      const px = x + w * f / FMAX;
+      const n = Math.round(f / 220);
+      const on = Math.abs(f - n * 220) < 11 && n >= 1;
+      slab(px, y, 26, 26 + amp * 150, C_PARTIAL[k % 7], on ? 165 : 120);
+    }
+  }
+  font(F_SMALL);
+  ctx.fillStyle = total > 0 && aligned === total ? C_AMBER : C_INK_SOFT;
+  txt(total > 0 && aligned === total ? '모든 배음이 선 위에 올라앉았습니다'
+                                     : '선에 올라앉은 배음 ' + aligned + ' / ' + total,
+      x + w, y - 172, 'right');
+  ctx.fillStyle = C_INK_SOFT; txt('Hz', x + w + 26, y + 24);
+}
+
+// ---------- 알고리즘 도표 ----------
+function drawAlgoField(x, y, w, h, n, alpha, live) {
+  const d = algoData(n);
+  let slots = 1, rows = 1;
+  for (const r of d) { slots = Math.max(slots, Math.ceil(r[1]) + 1); rows = Math.max(rows, r[2] + 1); }
+  const cw = w / slots, chh = h / Math.max(rows, 2), floorY = y + h;
+  softBand(x, floorY + 6, w, C_INK_SOFT, alpha * 0.16);
+  if (live) {
+    font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+    txt('바닥에 닿은 것만 소리가 나갑니다', x, floorY + 28);
+  }
+  const px = [], py = [];
+  for (const r of d) { px[r[0]] = x + (r[1] + 0.5) * cw; py[r[0]] = floorY - (r[2] + 0.5) * chh; }
+  for (const r of d) if (r[3] !== 0) softVLink(px[r[0]], py[r[0]], px[r[3]], py[r[3]], C_OP_MOD, alpha * 0.30);
+  const bw = Math.min(live ? 74 : 54, cw - 10), bh = live ? 36 : 26;
+  for (const r of d) {
+    const op = r[0], carrier = r[3] === 0, col = carrier ? C_OP_CAR : C_OP_MOD;
+    if (carrier && live) emitRings(px[op], py[op], bw * 0.62);
+    softBox(px[op], py[op], bw, bh, col, alpha);
+    font(F_SMALL); ctx.fillStyle = rgba(C_INK, alpha / 255);
+    txt('OP ' + op, px[op], py[op] + (live ? -4 : 0), 'center', 'middle');
+    if (live) {
+      ctx.fillStyle = rgba(col, alpha / 255 * 0.8);
+      txt(carrier ? 'CARRIER' : 'MOD', px[op], py[op] + 12, 'center', 'middle');
+    }
+  }
+}
+
+// ---------- 5단계 : 알고리즘 ----------
+function drawStage5() {
+  miniHeader('STAGE 05', '— 오퍼레이터를 배치하는 법');
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('미션 ' + (algoMission + 1) + ' / 3', 48, 122);
+  txt('지금 만든 구조', 48, 150);
+  drawAlgoField(60, 180, 400, 230, algo, 255, true);
+  ctx.fillStyle = stageColor();
+  txt('목표  ' + MISSION_LABEL[algoMission], 540, 150);
+  drawAlgoField(560, 180, 380, 230, MISSION_TARGET[algoMission], 90, false);
+  font(F_SMALL); ctx.fillStyle = C_INK;
+  txt(algoName(algo), 48, 470);
+  ctx.fillStyle = C_INK_SOFT; txt(algoDesc(algo), 48, 492);
+  const hit = algo === MISSION_TARGET[algoMission];
+  hintLine(hit ? '같아졌어요. 이대로 유지하세요'
+               : '[←] [→] 로 배치를 바꿔 오른쪽 모양을 만들어보세요', hit, 600);
+}
+
+// ---------- 6단계 : 타워 ----------
+function towerField(x, y, w, h, depth, alpha, live) {
+  const floorY = y + h, step = h / 3.4, cx = x + w / 2;
+  const bw = live ? 92 : 66, bh = live ? 38 : 28;
+  softBand(x - 20, floorY + 6, w + 40, C_INK_SOFT, alpha * 0.16);
+  if (live) {
+    font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+    txt('바닥에 닿은 것만 소리가 나갑니다', cx, floorY + 30, 'center');
+  }
+  for (let i = depth - 1; i >= 0; i--) {
+    const cy = floorY - (i + 0.5) * step;
+    const carrier = i === 0, c = carrier ? C_OP_CAR : C_OP_MOD;
+    // i 번 칸은 바로 아래 칸을 흔든다. 맨 아래 칸은 흔들 대상이 없다.
+    if (i >= 1) softVLink(cx, cy, cx, cy + step, C_OP_MOD, alpha * 0.30);
+    if (carrier && live) emitRings(cx, cy, bw * 0.56);
+    softBox(cx, cy, bw, bh, c, alpha);
+    font(F_SMALL); ctx.fillStyle = rgba(C_INK, alpha / 255);
+    txt('OP ' + (i + 1), cx, cy - (live ? 6 : 0), 'center', 'middle');
+    if (live) {
+      ctx.fillStyle = rgba(c, alpha / 255 * 0.9);
+      txt(carrier ? 'CARRIER' : 'MOD', cx, cy + 10, 'center', 'middle');
+    }
+  }
+  if (live) {
+    font(F_SMALL); ctx.fillStyle = C_INK;
+    txt(depth + '단 타워', cx, y - 18, 'center');
+  }
+}
+function drawTowerSpectrum(x, y, w, depth) {
+  const N = 14, gap = w / (N - 1);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('쌓을수록 배음이 겹겹이 늘어납니다', x, y - 112);
+  softBand(x - 16, y, w + 32, C_INK_SOFT, 34);
+  for (let k = 0; k < N; k++) {
+    // 층이 하나 늘 때마다 높은 쪽까지 성분이 살아난다
+    const reach = depth / 3;
+    const fall = Math.exp(-k / (2 + depth * 2.6));
+    const hn = fall * 92 * (k < N * reach + 1 ? 1 : 0.06);
+    if (hn < 2) continue;
+    slab(x + k * gap, y, 15, hn, C_PARTIAL[k % 7], 130);
+  }
+}
+function drawStage6() {
+  miniHeader('STAGE 06', '— 변조를 변조한다');
+  const target = TOWER_TARGET[towerMission], hit = tower === target;
+  towerField(120, 150, 220, 290, tower, 255, true);
+  towerField(740, 190, 160, 210, target, 70, false);
+  font(F_SMALL); ctx.fillStyle = stageColor(); txt('목표', 820, 432, 'center');
+  ctx.fillStyle = C_INK_SOFT; txt('미션 ' + (towerMission + 1) + ' / 2', 48, 122);
+  txt(TOWER_LABEL[towerMission], W / 2, 560, 'center');
+  drawTowerSpectrum(400, 500, 300, tower);
+  hintLine(hit ? '쌓았어요. 이대로 유지하세요'
+         : tower < target ? '[→] 로 한 층 더 올려보세요' : '[←] 로 한 층 내려보세요', hit, 608);
+}
+
+// ---------- 7단계 : 피드백 ----------
+function drawStage7() {
+  miniHeader('STAGE 07', '— 셀프 모듈레이션, 스스로를 흔든다');
+  const fb = clamp(feedback, 0, 127) / 127, rough = feedback > 110;
+  const cx = 250, cy = 250, r = 58;
+  for (let i = 3; i >= 1; i--) orb(cx, cy, r + i * 20, C_OP_CAR, 22 - i * 5);
+  orb(cx, cy, r, C_OP_CAR, 190);
+  emitRings(cx, cy, r + 24);
+  // 자기에게 돌아가는 고리
+  ctx.strokeStyle = rgba(C_WARN, 0.25 + 0.6 * fb); ctx.lineWidth = 1 + 2 * fb;
+  ctx.beginPath(); ctx.arc(cx, cy, r + 34, -0.7, 4.0); ctx.stroke();
+  font(F_SMALL); ctx.fillStyle = C_INK;
+  txt('CARRIER  캐리어', cx, cy + r + 56, 'center');
+  ctx.fillStyle = C_INK_SOFT;
+  txt('자기 출력을 자기 입력으로', cx, cy + r + 74, 'center');
+  txt('흔들어 줄 상대가 없습니다', cx, cy + r + 92, 'center');
+
+  const wx = 520, wy = 160, ww = 400, wh = 190;
+  font(F_SMALL); ctx.fillStyle = C_INK; txt('나오는 소리', wx + ww / 2, wy + 10, 'center');
+  ctx.fillStyle = C_INK_SOFT;
+  txt(feedback < 20 ? '매끈한 사인파입니다'
+    : feedback < 80 ? '한쪽으로 기울며 톱니처럼 변합니다'
+    : rough ? '주기가 깨져 거칠어집니다' : '배음이 가득 찼습니다', wx + ww / 2, wy + 30, 'center');
+  const p = [];
+  for (let i = 0; i <= ww; i += 2) {
+    const t = i / ww * 3;
+    let v = Math.sin(TAU * t);
+    for (let k = 2; k <= 9; k++) v += Math.sin(TAU * t * k) * Math.pow(fb, k - 1) / k;
+    if (rough) v += (Math.random() - 0.5) * 0.5 * (feedback - 110) / 17;
+    p.push([wx + i, wy + 120 - clamp(v, -2, 2) * 34]);
+  }
+  glowPath(p, rough ? C_WARN : C_OP_CAR, 1.5, 220);
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('피드백  FEEDBACK', 48, 122);
+  font(F_BIG); ctx.fillStyle = C_INK; txt(Math.round(feedback) + '', 48, 164);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('되돌리는 양을 정하는 손잡이입니다', 48, 190);
+  txt('신스에서는 FEEDBACK 으로 적혀 있습니다', 48, 208);
+  txt('목표', 952, 122, 'right');
+  orb(916, 158, 120, stageColor(), 70);
+  font(F_BIG); ctx.fillStyle = stageColor(); txt(TARGET_FB + '', 952, 164, 'right');
+
+  const hit = Math.abs(feedback - TARGET_FB) <= 5;
+  hintLine(rough ? '너무 올렸어요. 주기가 깨집니다. [←] 로 줄이세요'
+         : hit ? '맞았어요. 이대로 유지하세요'
+         : feedback < TARGET_FB ? '[→] 로 되돌림을 더 키워보세요'
+                                : '[←] 로 조금 줄여보세요', hit, 600);
+}
+</script>
+<script>
+// =============================================================
+//  단계를 마친 뒤의 설명
+//  여기가 이 도구의 알맹이다. 손으로 겪은 것을 말로 정리해 준다.
+// =============================================================
+const CLEAR_TITLE = ['', '캐리어와 모듈레이터의 관계', '소리의 시작과 끝 — 엔벨로프',
+  '얼마나 세게 흔드는가 — 변조 지수', '두 소리의 주파수 비',
+  '오퍼레이터를 배치하는 법 — 알고리즘', '변조를 변조한다 — 타워',
+  '자기 자신을 흔든다 — 셀프 모듈레이션'];
+const CLEAR_GUIDE = ['',
+ '방금 소리 두 개를 다뤘습니다.\n\n우리가 실제로 듣는 쪽이 캐리어(Carrier)입니다. 그 캐리어를 흔드는 쪽이 모듈레이터(Modulator)인데, 모듈레이터는 그 자체로 들리지 않습니다.\n\n천천히 흔들 때는 흔들리는 것이 그대로 들립니다. 그런데 1초에 스무 번을 넘어가면 귀가 더는 흔들림을 쫓지 못합니다. 그 대신 없던 배음이 생기면서 음색이 달라집니다.\n\n빠르기만 바꿨을 뿐, 흔드는 세기는 한 번도 건드리지 않았습니다.\n\n두 소리는 사실 같은 부품입니다. 이것을 오퍼레이터(Operator)라고 부르는데, 어디에 놓이느냐에 따라 역할이 달라집니다.',
+ '소리는 스위치처럼 켜졌다 꺼지지 않고, 서서히 커졌다가 잦아듭니다. 그 변화의 모양을 엔벨로프라고 부릅니다.\n\n소리가 가장 커질 때까지 걸리는 시간을 어택(Attack)이라고 합니다.\n\n어택이 짧으면 종이나 피아노처럼 때리는 소리가 되고, 길면 현악기처럼 서서히 밀려오는 소리가 됩니다.\n\n음색을 아무리 잘 만들어도 엔벨로프가 어긋나면 전혀 다른 악기로 들립니다.',
+ '흔드는 빠르기는 그대로 두고 이번에는 세기를 바꿨습니다. 이 세기를 변조 지수, 영어로는 모듈레이션 인덱스(Modulation Index)라고 합니다.\n\n약하게 흔들면 원래 음에 가까운 맑은 소리가 나고, 세게 흔들수록 없던 배음이 하나씩 더 생깁니다.\n\n기둥이 고르게 자라지 않는 것을 보셨을 겁니다. 지수를 올리면 각 배음이 커졌다 작아졌다를 반복합니다. 필터를 여는 것처럼 균일하게 밝아지지 않는다는 뜻이고, FM 소리가 살아 있게 들리는 이유도 여기에 있습니다.\n\n모듈레이터 소리 자체가 섞여 들어가는 것은 아닙니다. 귀에 닿는 것은 캐리어뿐이고, 모듈레이터는 배음이 생기는 간격을 정합니다.',
+ '캐리어와 모듈레이터의 주파수 비를 레시오(Ratio)라고 합니다.\n\n배음은 캐리어에서 모듈레이터 주파수만큼 떨어진 자리에 생깁니다. 그러니 이 비를 바꾸면 배음이 놓이는 자리가 통째로 옮겨갑니다.\n\n비가 정수면 배음이 격자에 그대로 올라앉습니다. 모든 성분이 하나의 음높이에 묶여서 맑고 악기다운 소리가 됩니다.\n\n정수에서 조금만 벗어나도 배음이 격자 사이로 떨어집니다. 서로 묶이지 않으니 음높이가 흐려지고 종이나 금속처럼 들립니다.\n\n맑은 악기 소리를 원하면 정수비, 종이나 효과음을 원하면 그 사이를 고릅니다.',
+ '오퍼레이터를 어떻게 배치할지 적어 둔 설계도를 알고리즘(Algorithm)이라고 합니다.\n\n바닥에 놓인 것은 캐리어라 소리가 나가고, 그 위에 얹힌 것은 모듈레이터라 아래를 흔들기만 합니다. 같은 부품인데 높이가 역할을 가릅니다.\n\n위로 길게 쌓으면 흔들림이 거듭 쌓여 금속성이 강한 날카로운 소리가 됩니다. 바닥에 나란히 놓으면 맑은 사인파가 여러 개 더해져 오르간처럼 두터워집니다. 둘을 섞으면 피아노나 벨처럼 현실적인 악기 소리에 가까워집니다.\n\nDX7에는 이런 설계도가 서른두 가지 있습니다. 음색을 고르는 일은 사실 설계도를 고르는 일에서 시작합니다.',
+ '모듈레이터 위에 또 모듈레이터를 올렸습니다. 이렇게 세로로 쌓은 구조를 타워라고 부릅니다.\n\n아래 칸이 받는 흔들림은 이미 흔들린 것입니다. 그래서 배음이 배음을 낳고, 한 층 올릴 때마다 성분이 겹겹이 불어납니다.\n\n단수가 높아질수록 높은 쪽 배음이 빠르게 늘어나 소리가 날카롭고 복잡해집니다. 금속을 때리는 소리, 유리가 부딪히는 소리, 효과음을 만들 때 쓰는 구조입니다.\n\n다만 쌓을수록 다루기 어려워집니다. 작은 값 변화가 소리를 크게 바꾸기 때문입니다.',
+ '지금까지는 늘 다른 오퍼레이터가 흔들어 주었습니다. 이번에는 자기 출력을 자기 입력으로 되돌려 스스로를 흔들었습니다. 이것을 셀프 모듈레이션이라고 합니다.\n\n되돌리는 양을 정하는 손잡이는 피드백(Feedback)이라고 부릅니다. DX7이든 요즘 플러그인이든 FEEDBACK 이라고 적혀 있으니, 현상의 이름과 손잡이의 이름이 다르다고 생각하면 됩니다.\n\n되돌리는 양을 키우면 매끈한 사인파가 한쪽으로 기울면서 톱니파에 가까워집니다. 끝까지 올리면 주기가 무너져 노이즈가 됩니다.\n\n일곱 단계를 모두 마쳤습니다. 자유 연주에서 직접 만들어보세요.'];
+
+function wrapText(s, x, y, w, lh) {
+  let yy = y;
+  for (const para of s.split('\n')) {
+    if (para === '') { yy += lh * 0.6; continue; }
+    let line = '';
+    for (const ch of para) {
+      if (ctx.measureText(line + ch).width > w && line) { txt(line, x, yy); yy += lh; line = ''; }
+      line += ch;
+    }
+    if (line) { txt(line, x, yy); yy += lh; }
+  }
+  return yy;
+}
+function drawClearPopup(stage) {
+  ctx.fillStyle = rgba(dark ? '#14161A' : '#F2F3F4', 0.93);
+  rr(PLATE_M, PLATE_M, W - PLATE_M * 2, H - PLATE_M * 2, PLATE_R); ctx.fill();
+  const ox = 742, oy = 330, orr = 138;
+  if (clearStageShown !== stage) { initClearBlobs(ox, oy, orr); clearStageShown = stage; }
+  updateClearBlobs();
+  for (let k = 0; k < CB; k++)
+    orb(cbx[k], cby[k], orr * (0.84 - 0.05 * k), C_PARTIAL[(k + stage) % 7], 112 - k * 8);
+  const pulse = 0.5 + 0.5 * Math.sin(frame * 0.035);
+  for (let i = 0; i < 40; i++) {
+    const a2 = TAU * i / 40;
+    orb(ox + Math.cos(a2) * (orr + 22), oy + Math.sin(a2) * (orr + 22), 15, C_AMBER, 46 + 40 * pulse);
+  }
+
+  font(F_SMALL); ctx.fillStyle = stageColor();
+  txt('STAGE ' + String(stage).padStart(2, '0') + ' — CLEAR', 80, 100);
+  font(F_TITLE); ctx.fillStyle = C_INK;
+  txt(CLEAR_TITLE[stage], 80, 156);
+  font(F_MID); ctx.fillStyle = C_INK_SOFT;
+  wrapText(CLEAR_GUIDE[stage], 80, 212, 580, 27);
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('마우스로 밀어보세요', ox, oy + orr + 54, 'center');
+  softBand(80, 592, 300, C_INK_SOFT, 30);
+  ctx.fillStyle = C_INK; txt('ENTER', 80, 622);
+  ctx.fillStyle = C_INK_SOFT;
+  txt(stage < 7 ? '— ' + (stage + 1) + '단계  ' + TAB_NAME[stage + 1] : '— HOME 으로 돌아가기', 146, 622);
+  for (let i = 1; i <= 7; i++) {
+    const x = 80 + (i - 1) * 42;
+    ctx.fillStyle = stageCleared[i] ? C_PARTIAL[(i - 1) % 7] : rgba(C_INK_SOFT, 0.3);
+    rr(x, 652, 36, 3, 2); ctx.fill();
+  }
+}
+</script>
+<script>
+// =============================================================
+//  [장면] 프리플레이 — 6 오퍼레이터 음색 에디터
+// =============================================================
+const FP_TX = 376;
+const FP_COL = [0, 64, 152, 224, 300, 376, 448], FP_COLW = [64, 88, 72, 76, 76, 72, 76];
+const FP_BINS = 46;
+const fpBin = new Float32Array(FP_BINS);
+const fpWaveBuf = new Float32Array(241);
+let fpBoxX = [], fpBoxY = [], fpPanX = 0, fpPanY = 0, fpPanW = 0, fpPanH = 0;
+let fpKbX = 0, fpKbY = 0, fpKbW = 0, fpKbH = 0, fpMouseKey = -1, fpDragAcc = 0;
+let fpBoxW = 54;
+const FP_BOX_H = 30;
+
+const fpMidi = ki => 12 * fpOctave + 12 + FP_SEMI[ki];
+function fpNoteOn(ki) {
+  if (ki < 0 || fpDown[ki]) return;
+  fpDown[ki] = true; snd.noteOn(fpMidi(ki));
+}
+function fpNoteOff(ki) {
+  if (ki < 0 || !fpDown[ki]) return;
+  fpDown[ki] = false; snd.noteOff(fpMidi(ki));
+}
+function fpAllOff() { for (let i = 0; i < 16; i++) fpDown[i] = false; snd.allOff(); }
+
+// 한 칸씩 더하지 않고 곱해서 올린다. 10→20ms 와 1000→1010ms 는
+// 귀에 전혀 다른 크기이기 때문이다.
+function fpNudge(dir) {
+  if (!dir) return;
+  if (fpOp === FP_COMMON) {
+    if (fpParam === 0) dir > 0 ? algoNext() : algoPrev();
+    else feedback = clamp(feedback + dir * 2, 0, 127);
+    return;
+  }
+  const i = fpOp;
+  switch (fpParam) {
+    case 0: {
+      let k = 0, best = 1e9;
+      FP_RATIOS.forEach((v, j) => { const e = Math.abs(v - fpRatio[i]); if (e < best) { best = e; k = j; } });
+      fpRatio[i] = FP_RATIOS[clamp(k + dir, 0, FP_RATIOS.length - 1)]; break;
+    }
+    case 1: fpLevel[i] = clamp(fpLevel[i] + dir * 2, 0, 99); break;
+    case 2: fpA[i] = clamp(fpA[i] * (dir > 0 ? 1.18 : 1 / 1.18) + dir * 0.4, 0.5, 2000); break;
+    case 3: fpD[i] = clamp(fpD[i] * (dir > 0 ? 1.14 : 1 / 1.14) + dir, 2, 6000); break;
+    case 4: fpS[i] = clamp(fpS[i] + dir * 0.04, 0, 1); break;
+    default: fpR[i] = clamp(fpR[i] * (dir > 0 ? 1.14 : 1 / 1.14) + dir, 2, 6000);
+  }
+}
+function fpMoveParam(d) { const n = fpOp === FP_COMMON ? 2 : 6; fpParam = (fpParam + d + n) % n; }
+function fpMoveOp(d) {
+  fpOp = (fpOp + d + FP_ROWS) % FP_ROWS;
+  fpParam = Math.min(fpParam, (fpOp === FP_COMMON ? 2 : 6) - 1);
+}
+
+// 엔진과 같은 식. 그래서 여기 보이는 일그러짐이 실제로 들리는 일그러짐이다.
+function fpOpWave(i, t, depth) {
+  let m = 0;
+  if (depth < 3) for (const j of fpModsOf(i)) {
+    const lv = clamp(fpLevel[j], 0, 99) / 99;
+    m += fpOpWave(j, t, depth + 1) * (lv * lv * 9);
+  }
+  return Math.sin(TAU * fpRatio[i] * t + m);
+}
+
+function drawFreePlay() {
+  drawHomeTab();
+  if (!keyHeldAny) for (let i = 0; i < 16; i++) if (fpDown[i] && i !== fpMouseKey) fpNoteOff(i);
+
+  font(F_MID); ctx.fillStyle = C_INK; txt('FREE PLAY', 48, 76);
+  const fw = ctx.measureText('FREE PLAY').width;
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('음색 만들기', 48 + fw + 42, 76);
+  ctx.fillStyle = C_INK_SOFT; txt('[,] [.]', 952, 76, 'right');
+  font(F_MID);
+  const nameW = ctx.measureText(FP_PRESET_NAME[fpPreset]).width;
+  ctx.fillStyle = C_AMBER; txt(FP_PRESET_NAME[fpPreset], 952 - 46, 76, 'right');
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('PRESET ' + (fpPreset + 1) + '/7', 952 - 46 - nameW - 16, 76, 'right');
+  softBand(48, 88, 904, C_INK_SOFT, 26);
+
+  drawFpAlgoPanel(48, 102, 300, 236);
+  drawFpTable(360, 102, 600, 236);
+  drawFpSpectrum(48, 352, 400, 118);
+  drawFpOpDetail(470, 352, 482, 118);
+  drawFpKeyboard(48, 484, 904, 116);
+
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  softBand(48, 600, 904, C_INK_SOFT, 22);
+  txt('A W S E D F T G Y H U J K  건반      Z X  옥타브 ' + fpOctave
+    + '      - =  알고리즘      , .  프리셋      화음 ' + snd.held + ' / 8', 48, 622);
+  txt('← →  값      ↑ ↓  연산자 줄      [ ]  항목      1  소리 켜기      ·      A D R 은 밀리초, S 는 0~1, 레벨은 0~99', 48, 642);
+}
+
+function drawFpAlgoPanel(x, y, w, h) {
+  fpPanX = x; fpPanY = y; fpPanW = w; fpPanH = h;
+  const panSel = fpOp === FP_COMMON && fpParam === 0;
+  font(F_SMALL); ctx.fillStyle = C_INK; txt(algoName(algo), x, y + 12);
+  ctx.fillStyle = C_AMBER; txt('[-] [=]', x + w, y + 12, 'right');
+  ctx.fillStyle = C_INK_SOFT; txt(algoDesc(algo), x, y + 30);
+  if (panSel) {
+    ctx.fillStyle = rgba(C_AMBER, 0.6);
+    font(F_SMALL);
+    rr(x, y + 17, Math.min(w, ctx.measureText(algoName(algo)).width + 10), 2, 1); ctx.fill();
+  }
+  softBand(x, y + 40, w, C_INK_SOFT, panSel ? 40 : 22);
+
+  const d = algoData(algo);
+  let slots = 1, rows = 1;
+  for (const r of d) { slots = Math.max(slots, Math.ceil(r[1]) + 1); rows = Math.max(rows, r[2] + 1); }
+  const fx = x + 10, fy = y + 56, fw2 = w - 20, fh = h - 92;
+  const cw = fw2 / slots, chh = fh / Math.max(rows, 2), floorY = fy + fh;
+  fpBoxW = Math.min(54, cw - 10);
+  const px = [], py = [];
+  for (const r of d) {
+    px[r[0]] = fx + (r[1] + 0.5) * cw; py[r[0]] = floorY - (r[2] + 0.5) * chh;
+    fpBoxX[r[0]] = px[r[0]]; fpBoxY[r[0]] = py[r[0]];
+  }
+  softBand(fx, floorY + 4, fw2, C_INK_SOFT, 30);
+  for (const r of d) if (r[3] !== 0) softVLink(px[r[0]], py[r[0]], px[r[3]], py[r[3]], C_OP_MOD, 34);
+  for (const r of d) {
+    const op = r[0], idx = op - 1, carrier = r[3] === 0, sel = fpOp === idx;
+    const col = carrier ? C_OP_CAR : C_OP_MOD, lv = clamp(fpLevel[idx], 0, 99) / 99;
+    const alpha = 70 + 150 * lv;
+    if (sel) orb(px[op], py[op], 56, C_AMBER, 70);
+    softBox(px[op], py[op], fpBoxW, FP_BOX_H, col, alpha);
+    font(F_SMALL); ctx.fillStyle = rgba(C_INK, (90 + 165 * lv) / 255);
+    txt('OP ' + op, px[op], py[op] - 5, 'center', 'middle');
+    const lw = fpBoxW - 18;
+    ctx.fillStyle = rgba(col, 0.24); rr(px[op] - lw / 2, py[op] + 7, lw, 3, 2); ctx.fill();
+    ctx.fillStyle = rgba(col, 0.82); rr(px[op] - lw / 2, py[op] + 7, lw * lv, 3, 2); ctx.fill();
+  }
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('바닥에 닿은 것만 소리가 나갑니다', x, floorY + 26);
+}
+
+function fpCell(val, col, ry, sel, c) {
+  const cx = FP_TX + FP_COL[col] + FP_COLW[col] / 2;
+  if (sel) { ctx.fillStyle = rgba(C_AMBER, 0.6); rr(cx - FP_COLW[col] / 2 + 4, ry + 11, FP_COLW[col] - 8, 2, 1); ctx.fill(); }
+  ctx.fillStyle = sel ? C_INK : mix(c, C_BG, 0.35);
+  txt(val, cx, ry, 'center', 'middle');
+}
+function drawFpTable(x, y, w, h) {
+  const rowH = 28, headY = y + 6;
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('연산자', FP_TX + FP_COLW[0] / 2, headY + 10, 'center', 'middle');
+  FP_PARAM.forEach((p, c) => txt(p, FP_TX + FP_COL[c + 1] + FP_COLW[c + 1] / 2, headY + 10, 'center', 'middle'));
+  softBand(FP_TX - 8, headY + 24, 540, C_INK_SOFT, 26);
+  for (let r = 0; r < FP_ROWS; r++) {
+    const ry = headY + 32 + r * rowH + rowH / 2, selRow = fpOp === r;
+    if (selRow) { ctx.fillStyle = rgba(C_AMBER, 0.16); rr(FP_TX - 10, ry - rowH / 2 + 2, 544, rowH - 4, 4); ctx.fill(); }
+    if (r === FP_COMMON) {
+      ctx.fillStyle = selRow ? C_INK : C_INK_SOFT;
+      txt('공통', FP_TX + FP_COLW[0] / 2, ry, 'center', 'middle');
+      fpCell('ALGO ' + algo, 1, ry, selRow && fpParam === 0, C_INK);
+      fpCell(Math.round(feedback) + '', 2, ry, selRow && fpParam === 1, C_WARN);
+      continue;
+    }
+    const carrier = fpIsCarrier(r), oc = carrier ? C_OP_CAR : C_OP_MOD;
+    ctx.fillStyle = selRow ? oc : mix(oc, C_BG, 0.45);
+    txt('OP ' + (r + 1), FP_TX + FP_COLW[0] / 2, ry, 'center', 'middle');
+    fpCell(nf(fpRatio[r], 2), 1, ry, selRow && fpParam === 0, oc);
+    fpCell(Math.round(fpLevel[r]) + '', 2, ry, selRow && fpParam === 1, oc);
+    fpCell(Math.round(fpA[r]) + '', 3, ry, selRow && fpParam === 2, C_INK);
+    fpCell(Math.round(fpD[r]) + '', 4, ry, selRow && fpParam === 3, C_INK);
+    fpCell(nf(fpS[r], 2), 5, ry, selRow && fpParam === 4, C_INK);
+    fpCell(Math.round(fpR[r]) + '', 6, ry, selRow && fpParam === 5, C_INK);
+  }
+}
+
+// 파라미터로 계산해 그리지 않고 엔진이 내보낸 파형을 그대로 분석한다.
+// 그래야 화면과 소리가 어긋날 수 없다.
+// 건반을 누르고 있으면 엔진이 실제로 내보낸 파형을 분석한다.
+// 누르고 있지 않거나 소리가 아직 안 열렸으면, 같은 식으로 계산한
+// 파형을 대신 쓴다. 값을 만지는 동안 이 판이 죽어 있으면
+// 무엇을 바꾸고 있는지 보이지 않기 때문이다.
+let fpSpecKey = '', fpSpecBuf = new Float32Array(512);
+function fpBuildAnalytic() {
+  const key = algo + '|' + fpRatio.join() + '|' + fpLevel.join();
+  if (key === fpSpecKey) return;
+  fpSpecKey = key;
+  const f0 = 261.63, SR = 44100;
+  for (let n = 0; n < 512; n++) {
+    const t = f0 * n / SR;
+    let y = 0;
+    for (let c = 0; c < 6; c++)
+      if (fpIsCarrier(c)) y += clamp(fpLevel[c], 0, 99) / 99 * fpOpWave(c, t, 0);
+    fpSpecBuf[n] = y * 0.3;
+  }
+}
+function drawFpSpectrum(x, y, w, h) {
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT; txt('배음', x, y + 10);
+  const by = y + h;
+  softBand(x, by + 2, w, C_INK_SOFT, 26);
+
+  const live = snd.ready && snd.on && snd.held > 0;
+  let buf, SR, w0, L;
+  if (live) {
+    buf = snd.scope; SR = snd.ctx.sampleRate; L = buf.length;
+    w0 = (snd.scopeW - 512 + L) % L;
+  } else {
+    fpBuildAnalytic();
+    buf = fpSpecBuf; SR = 44100; L = 512; w0 = 0;
+  }
+  if (!live) { ctx.fillStyle = C_INK_SOFT; txt('누르기 전 — 값으로 계산한 모습', x + w, y + 10, 'right'); }
+  const N = 512;
+  for (let b = frame & 1; b < FP_BINS; b += 2) {
+    const f = 55 * Math.pow(9000 / 55, b / (FP_BINS - 1));
+    const coeff = 2 * Math.cos(TAU * f / SR);
+    let s1 = 0, s2 = 0;
+    for (let i = 0; i < N; i++) {
+      const s0 = buf[(w0 + i) % L] + coeff * s1 - s2;
+      s2 = s1; s1 = s0;
+    }
+    const mag = Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)) / (N * 0.25);
+    const db = 20 * Math.log10(Math.max(mag, 1e-5));
+    fpBin[b] = lerp(fpBin[b], clamp((db + 62) / 62, 0, 1), 0.35);
+  }
+  const bw = w / FP_BINS;
+  for (let b = 0; b < FP_BINS; b++) {
+    const bh = (h - 18) * fpBin[b];
+    ctx.fillStyle = rgba(C_PARTIAL[b % 7], (40 + 170 * fpBin[b]) / 255);
+    rr(x + b * bw + 1, by - bh, bw - 2, bh, 2); ctx.fill();
+  }
+}
+
+// 고른 오퍼레이터 하나만. 표의 숫자가 소리의 무엇인지 드러나게.
+function drawFpOpDetail(x, y, w, h) {
+  const i = fpOp === FP_COMMON ? 0 : fpOp;
+  const carrier = fpIsCarrier(i), oc = carrier ? C_OP_CAR : C_OP_MOD;
+  const lv = clamp(fpLevel[i], 0, 99) / 99;
+  const live = snd.ready && snd.on ? snd.opEnv[i] : 0;
+
+  font(F_SMALL); ctx.fillStyle = oc; txt('OP ' + (i + 1), x, y + 10);
+  ctx.fillStyle = C_INK_SOFT;
+  txt(carrier ? '캐리어 · 이 소리가 귀에 닿습니다'
+              : '모듈레이터 · OP ' + (fpTargetOf(i) + 1) + ' 을 흔듭니다', x + 44, y + 10);
+  if (fpLevel[i] <= 0) { ctx.fillStyle = C_WARN; txt('레벨 0 — 아무 일도 하지 않습니다', x + w, y + 10, 'right'); }
+
+  const by = y + 22, bh = h - 22;
+  const ex = x, ew = 206, eh = bh - 20, ey = by + 4, eb = ey + eh;
+  // 시간을 그대로 쓰면 2ms 어택이 선 하나도 못 된다. 눌러서 그린다.
+  const pA = Math.pow(Math.max(fpA[i], .5), .35), pD = Math.pow(Math.max(fpD[i], 1), .35),
+        pR = Math.pow(Math.max(fpR[i], 1), .35), pS = (pA + pD + pR) * .3;
+  const tot = pA + pD + pS + pR;
+  const wA = ew * pA / tot, wD = ew * pD / tot, wS = ew * pS / tot, wR = ew * pR / tot;
+  const sv = clamp(fpS[i], 0, 1);
+  ctx.strokeStyle = C_LINE; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(ex, eb); ctx.lineTo(ex + ew, eb); ctx.stroke();
+  ctx.strokeStyle = rgba(C_INK_SOFT, 0.18);
+  for (const vx2 of [wA, wA + wD, wA + wD + wS]) {
+    ctx.beginPath(); ctx.moveTo(ex + vx2, ey); ctx.lineTo(ex + vx2, eb); ctx.stroke();
+  }
+  const pts = [[ex, eb], [ex + wA, ey], [ex + wA + wD, eb - eh * sv],
+               [ex + wA + wD + wS, eb - eh * sv], [ex + ew, eb]];
+  ctx.fillStyle = rgba(oc, 0.16);
+  ctx.beginPath(); pts.forEach((p, k) => k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+  ctx.closePath(); ctx.fill();
+  glowPath(pts, oc, 1.6, 220);
+  font(F_SMALL); ctx.fillStyle = C_INK_SOFT;
+  txt('A ' + Math.round(fpA[i]), ex + wA / 2, eb + 14, 'center');
+  txt('D ' + Math.round(fpD[i]), ex + wA + wD / 2, eb + 14, 'center');
+  txt('S ' + nf(sv, 2), ex + wA + wD + wS / 2, eb + 14, 'center');
+  txt('R ' + Math.round(fpR[i]), ex + wA + wD + wS + wR / 2, eb + 14, 'center');
+  const gx = ex + ew + 10;
+  ctx.fillStyle = rgba(C_INK_SOFT, 0.16); rr(gx, ey, 4, eh, 2); ctx.fill();
+  ctx.fillStyle = rgba(oc, 0.9); rr(gx, eb - eh * live, 4, eh * live, 2); ctx.fill();
+
+  const vx = x + 240, vw = w - 240, vy = by + 2, vh = bh - 46;
+  const cyc = clamp(fpRatio[i] * 2, 0.5, 26);
+  const amp = (vh / 2 - 2) * lv * (0.4 + 0.6 * live);
+  ctx.strokeStyle = C_LINE; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(vx, vy + vh / 2); ctx.lineTo(vx + vw, vy + vh / 2); ctx.stroke();
+  const wp = [];
+  for (let k = 0; k <= 240; k++) {
+    const t = k / 240 * cyc / Math.max(fpRatio[i], 0.001);
+    wp.push([vx + vw * k / 240, vy + vh / 2 - fpOpWave(i, t, 0) * amp]);
+  }
+  glowPath(wp, oc, 1.5, 60 + 170 * lv);
+
+  const base = snd.ready ? 440 * Math.pow(2, (12 * fpOctave + 12 - 69) / 12) : 220;
+  font(F_SMALL); ctx.fillStyle = C_INK; txt('× ' + nf(fpRatio[i], 2), vx, vy + vh + 16);
+  ctx.fillStyle = C_INK_SOFT; txt(Math.round(base * fpRatio[i]) + ' Hz', vx + 62, vy + vh + 16);
+  txt((carrier ? '음량 ' : '흔드는 세기 ') + Math.round(fpLevel[i]), x + w, vy + vh + 16, 'right');
+  ctx.fillStyle = rgba(C_INK_SOFT, 0.16); rr(vx, vy + vh + 26, vw, 4, 2); ctx.fill();
+  ctx.fillStyle = rgba(oc, 0.86); rr(vx, vy + vh + 26, vw * lv, 4, 2); ctx.fill();
+}
+
+const fpSemiToKey = s => FP_SEMI.indexOf(s);
+function drawFpKeyboard(x, y, w, h) {
+  fpKbX = x; fpKbY = y; fpKbW = w; fpKbH = h;
+  const ww = w / FP_WHITE.length;
+  for (let i = 0; i < FP_WHITE.length; i++) {
+    const ki = fpSemiToKey(FP_WHITE[i]), down = ki >= 0 && fpDown[ki], kx = x + i * ww;
+    ctx.fillStyle = down ? rgba(C_AMBER, 0.78) : rgba(dark ? '#2A2E35' : '#D9D9D9', 0.45);
+    rr(kx + 1, y, ww - 2, h, 4); ctx.fill();
+    ctx.strokeStyle = rgba(C_INK_SOFT, 0.28); ctx.lineWidth = 1;
+    rr(kx + 1, y, ww - 2, h, 4); ctx.stroke();
+    if (ki >= 0) {
+      font(F_SMALL); ctx.fillStyle = down ? C_INK : C_INK_SOFT;
+      txt(FP_KEYS[ki].toUpperCase(), kx + ww / 2, y + h - 12, 'center');
+    }
+  }
+  const bw = ww * 0.58, bh = h * 0.62;
+  for (const semi of FP_BLACK) {
+    let left = 0;
+    FP_WHITE.forEach((v, k) => { if (v < semi) left = k; });
+    const ki = fpSemiToKey(semi), down = ki >= 0 && fpDown[ki];
+    const kx = x + (left + 1) * ww - bw / 2;
+    ctx.fillStyle = down ? rgba(C_AMBER, 0.9) : rgba(C_INK, 0.6);
+    rr(kx, y, bw, bh, 3); ctx.fill();
+    if (ki >= 0) {
+      font(F_SMALL); ctx.fillStyle = down ? C_INK : C_BG;
+      txt(FP_KEYS[ki].toUpperCase(), kx + bw / 2, y + bh - 10, 'center');
+    }
+  }
+}
+</script>
+<script>
+// =============================================================
+//  입력
+//  키는 글자가 아니라 '어느 자리의 키인가'(code)로 받는다.
+//  한글 입력기가 켜져 있으면 A 를 눌러도 글자로는 'ㅁ' 이 오기 때문이다.
+// =============================================================
+let mx = 0, my = 0, keyHeldAny = false, dragging = false;
+
+function modeSelect() { if (scene === LOBBY) lobbyCursor = 1 - lobbyCursor; }
+function modeConfirm() {
+  for (let i = 1; i <= 7; i++) if (stageDone[i]) {
+    stageDone[i] = false;
+    if (i < 7) { questStage = i + 1; holdFrames = 0; displayMatchRate = 0; }
+    else { resetQuest(); scene = LOBBY; }
+    return;
+  }
+  if (scene === LOBBY) {
+    scene = lobbyCursor === 0 ? QUEST : FREE;
+    if (scene === QUEST) { resetQuest(); snd.holdOn(); }
+    else { fpAllOff(); if (!fpInited) { fpLoadPreset(0); fpInited = true; } }
+  }
+}
+function modeBack() { fpAllOff(); resetQuest(); scene = LOBBY; }
+function resetQuest() {
+  questStage = 1; holdFrames = 0; algoMission = 0; towerMission = 0; missionFlash = 0;
+  modFreq = 2; currentAttack = 50; fmIndex = 0; fmRatio = 1.41; algo = 14; tower = 1; feedback = 0;
+  for (let i = 1; i <= 7; i++) stageDone[i] = false;
+  displayMatchRate = 0;
+}
+
+addEventListener('keydown', e => {
+  keyHeldAny = true;
+  const c = e.code;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(c)) e.preventDefault();
+
+  if (scene === LOBBY) {
+    if (c === 'ArrowUp' || c === 'ArrowDown') { modeSelect(); return; }
+  } else if (scene === FREE) {
+    if (c === 'ArrowUp')    { fpMoveOp(-1); return; }
+    if (c === 'ArrowDown')  { fpMoveOp(1);  return; }
+    if (c === 'ArrowRight') { fpNudge(1);   return; }
+    if (c === 'ArrowLeft')  { fpNudge(-1);  return; }
+    const ki = FP_CODES.indexOf(c);
+    if (ki >= 0) { fpNoteOn(ki); return; }
+    if (c === 'KeyZ') { fpAllOff(); fpOctave = Math.max(1, fpOctave - 1); return; }
+    if (c === 'KeyX') { fpAllOff(); fpOctave = Math.min(7, fpOctave + 1); return; }
+    if (c === 'BracketLeft')  { fpMoveParam(-1); return; }
+    if (c === 'BracketRight') { fpMoveParam(1);  return; }
+    if (c === 'Minus')  { algoPrev(); return; }
+    if (c === 'Equal')  { algoNext(); return; }
+    if (c === 'Comma')  { fpLoadPreset(fpPreset - 1); return; }
+    if (c === 'Period') { fpLoadPreset(fpPreset + 1); return; }
+  } else if (scene === QUEST) {
+    const st = questStage;
+    if (c === 'ArrowRight') {
+      if (st === 1) modFreq = Math.min(modFreq * 1.09, MODF_MAX);
+      else if (st === 2) currentAttack = Math.min(currentAttack + 1, 100);
+      else if (st === 3) fmIndex = Math.min(fmIndex + 2, 127);
+      else if (st === 4) fmRatio = Math.min(fmRatio + 0.03, 4);
+      else if (st === 5) algoNext();
+      else if (st === 6) tower = Math.min(tower + 1, 3);
+      else feedback = Math.min(feedback + 2, 127);
+      return;
+    }
+    if (c === 'ArrowLeft') {
+      if (st === 1) modFreq = Math.max(modFreq / 1.09, MODF_MIN);
+      else if (st === 2) currentAttack = Math.max(currentAttack - 1, 0);
+      else if (st === 3) fmIndex = Math.max(fmIndex - 2, 0);
+      else if (st === 4) fmRatio = Math.max(fmRatio - 0.03, 0.5);
+      else if (st === 5) algoPrev();
+      else if (st === 6) tower = Math.max(tower - 1, 1);
+      else feedback = Math.max(feedback - 2, 0);
+      return;
+    }
+  }
+  if (c === 'Enter' || c === 'NumpadEnter') modeConfirm();
+  else if (c === 'Backspace') modeBack();
+  else if (c === 'KeyN') { if (scene === QUEST) stageDone[questStage] = true; }
+  else if (c === 'Digit1') snd.on ? (snd.on = false, snd.allOff()) : snd.start().then(() => { if (scene === QUEST) snd.holdOn(); });
+  else if (c === 'Digit3') setTheme(!dark);
+});
+addEventListener('keyup', e => {
+  keyHeldAny = false;
+  if (scene === FREE) fpNoteOff(FP_CODES.indexOf(e.code));
+});
+
+// ---------- 마우스·터치 ----------
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  const p = e.touches ? e.touches[0] : e;
+  mx = (p.clientX - r.left) * W / r.width;
+  my = (p.clientY - r.top) * H / r.height;
+}
+function fpPickPanel() {
+  if (mx < fpPanX - 6 || mx > fpPanX + fpPanW + 6) return false;
+  if (my < fpPanY - 6 || my > fpPanY + fpPanH + 10) return false;
+  for (let op = 1; op <= 6; op++)
+    if (Math.abs(mx - fpBoxX[op]) <= fpBoxW / 2 + 6 && Math.abs(my - fpBoxY[op]) <= FP_BOX_H / 2 + 6) {
+      fpOp = op - 1; fpParam = Math.min(fpParam, 5); return true;
+    }
+  fpOp = FP_COMMON; fpParam = 0; return true;
+}
+function fpPickKeyboard() {
+  if (mx < fpKbX || mx > fpKbX + fpKbW || my < fpKbY || my > fpKbY + fpKbH) return false;
+  const ww = fpKbW / FP_WHITE.length, bw = ww * 0.58, bh = fpKbH * 0.62;
+  for (const semi of FP_BLACK) {
+    let left = 0;
+    FP_WHITE.forEach((v, k) => { if (v < semi) left = k; });
+    const kx = fpKbX + (left + 1) * ww - bw / 2;
+    if (mx >= kx && mx < kx + bw && my < fpKbY + bh) {
+      fpMouseKey = fpSemiToKey(semi); fpNoteOn(fpMouseKey); return true;
+    }
+  }
+  const wi = clamp(Math.floor((mx - fpKbX) / ww), 0, FP_WHITE.length - 1);
+  fpMouseKey = fpSemiToKey(FP_WHITE[wi]); fpNoteOn(fpMouseKey); return true;
+}
+function fpPickCell() {
+  const headY = 108, rowH = 28;
+  if (mx < FP_TX - 20 || mx > FP_TX + 540) return false;
+  const r = Math.floor((my - (headY + 32)) / rowH);
+  if (r < 0 || r >= FP_ROWS) return false;
+  fpOp = r;
+  const n = r === FP_COMMON ? 2 : 6;
+  for (let c = 1; c <= n; c++) {
+    const cx = FP_TX + FP_COL[c];
+    if (mx >= cx && mx < cx + FP_COLW[c]) { fpParam = c - 1; break; }
+  }
+  fpParam = Math.min(fpParam, n - 1);
+  return true;
+}
+function down(e) {
+  pos(e); dragging = true;
+  e.preventDefault();
+  if (scene === LOBBY) {
+    for (let i = 0; i < 2; i++) if (overLobbyItem(i)) { lobbyCursor = i; modeConfirm(); return; }
+    return;
+  }
+  if (scene === FREE) {
+    if (overTab(0)) { modeBack(); return; }
+    if (fpPickPanel()) return;
+    if (fpPickKeyboard()) return;
+    fpPickCell(); return;
+  }
+  let popup = 0;
+  for (let i = 1; i <= 7; i++) if (stageDone[i]) popup = i;
+  if (popup) {
+    // 오른쪽 구체는 만지는 자리다. 거기서 누른 것은 넘기기로 치지 않는다.
+    if (Math.hypot(mx - 742, my - 330) < 230) return;
+    modeConfirm(); return;
+  }
+  if (overTab(0)) { modeBack(); return; }
+  for (let i = 1; i <= 7; i++) if (overTab(i)) { gotoStage(i); return; }
+}
+function move(e) {
+  const pmx = mx; pos(e);
+  if (!dragging) return;        // 누르지 않았어도 위에서 좌표는 갱신된다
+  if (e.cancelable) e.preventDefault();
+  if (my < TAB_Y + TAB_H + 10) return;
+  const dx = mx - pmx;
+  if (scene === FREE) {
+    if (fpMouseKey >= 0) {
+      const prev = fpMouseKey; fpMouseKey = -1;
+      if (!fpPickKeyboard()) { fpNoteOff(prev); return; }
+      if (fpMouseKey !== prev) fpNoteOff(prev);
+      return;
+    }
+    if (fpOp === FP_COMMON && fpParam === 0) return;
+    fpDragAcc += dx * 0.26;
+    while (fpDragAcc >= 1)  { fpNudge(1);  fpDragAcc -= 1; }
+    while (fpDragAcc <= -1) { fpNudge(-1); fpDragAcc += 1; }
+    return;
+  }
+  if (scene !== QUEST) return;
+  const d = dx * 0.01;
+  if (questStage === 1) modFreq = clamp(modFreq * (1 + d), MODF_MIN, MODF_MAX);
+  else if (questStage === 2) currentAttack = clamp(currentAttack + d * 60, 0, 100);
+  else if (questStage === 3) fmIndex = clamp(fmIndex + d * 80, 0, 127);
+  else if (questStage === 4) fmRatio = clamp(fmRatio + d * 2, 0.5, 4);
+  else if (questStage === 7) feedback = clamp(feedback + d * 80, 0, 127);
+}
+function up() { dragging = false; if (fpMouseKey >= 0) { fpNoteOff(fpMouseKey); fpMouseKey = -1; } }
+cv.addEventListener('mousedown', down); cv.addEventListener('touchstart', down, { passive: false });
+addEventListener('mousemove', move);    cv.addEventListener('touchmove', move, { passive: false });
+addEventListener('mouseup', up);        addEventListener('touchend', up);
+
+// =============================================================
+//  화면 맞추기 · 되돌이
+// =============================================================
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = (W * s) + 'px';
+  cv.style.height = (H * s) + 'px';
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+}
+addEventListener('resize', fit); fit();
+
+function loop() {
+  frame++;
+  displayAttack = lerp(displayAttack, currentAttack, 0.15);
+  matchRate = calcMatch();
+  displayMatchRate = lerp(displayMatchRate, matchRate, 0.1);
+  drawPlate();
+  try { soundSync(); } catch (e) {}
+  if (scene === LOBBY) drawLobby();
+  else if (scene === QUEST) drawQuest();
+  else drawFreePlay();
+  if (snd.failed) {
+    softPill(W / 2, H - 22, 620, 26, C_WARN, 40);
+    font(F_SMALL); ctx.fillStyle = C_WARN;
+    txt('♪ ' + snd.failed + ' — 터미널에서 python3 -m http.server 로 띄우거나, 깃허브 페이지에서 열어주세요',
+        W / 2, H - 22, 'center', 'middle');
+  }
+  requestAnimationFrame(loop);
+}
+
+// 브라우저는 사람이 한 번 건드리기 전에는 소리를 못 낸다. 그 한 번을
+// 따로 받아내는 막을 세우지 않고, 처음 누르거나 누른 키에 슬쩍 얹는다.
+// 어차피 첫 동작은 로비에서 뭘 고르는 일이라 따로 시킬 이유가 없다.
+async function unlock() {
+  removeEventListener('pointerdown', unlock);
+  removeEventListener('keydown', unlock);
+  removeEventListener('touchstart', unlock);
+  try {
+    await snd.start();
+    if (scene === QUEST) snd.holdOn();     // 퀘스트는 지속음
+  } catch (e) { console.warn('소리를 열지 못했습니다:', e); }
+}
+addEventListener('pointerdown', unlock);
+addEventListener('keydown', unlock);
+addEventListener('touchstart', unlock);
+
+setTheme(false);
+loop();
+</script>
+</body>
+</html>
